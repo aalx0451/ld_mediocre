@@ -9168,29 +9168,33 @@ void Section<A>::makeFixups(class Parser<A>& parser, const struct Parser<A>::CFI
 
 	// add follow-on fixups if .o file is missing .subsections_via_symbols
 	if ( this->addFollowOnFixups() ) {
-		Atom<A>* end = &_endAtoms[-1];
-		for(Atom<A>* p = _beginAtoms; p < end; ++p) {
-			typename Parser<A>::SourceLocation src(p, 0);
-			Atom<A>* nextAtom = &p[1];
-			if ( (strncmp(p->section().sectionName(), "__objc_", 7) == 0) && (strcmp(p->section().segmentName(), "__DATA") == 0) ) {
-				// <rdar://problem/58990312> don't chain objc structures when subsections_via_symbols is missing
-			}
-			else if ( p->contentType() == ld::Atom::typeInitializerPointers ) {
-				// <rdar://problem/69601577> don't chain initialzer pointers
-			}
-			else {
-				parser.addFixup(src, ld::Fixup::k1of1, ld::Fixup::kindNoneFollowOn, nextAtom);
+		if ( _endAtoms - _beginAtoms > 1 ) {
+			Atom<A>* end = _endAtoms - 1;
+			for(Atom<A>* p = _beginAtoms; p < end; ++p) {
+				typename Parser<A>::SourceLocation src(p, 0);
+				Atom<A>* nextAtom = &p[1];
+				if ( (strncmp(p->section().sectionName(), "__objc_", 7) == 0) && (strcmp(p->section().segmentName(), "__DATA") == 0) ) {
+					// <rdar://problem/58990312> don't chain objc structures when subsections_via_symbols is missing
+				}
+				else if ( p->contentType() == ld::Atom::typeInitializerPointers ) {
+					// <rdar://problem/69601577> don't chain initialzer pointers
+				}
+				else {
+					parser.addFixup(src, ld::Fixup::k1of1, ld::Fixup::kindNoneFollowOn, nextAtom);
+				}
 			}
 		}
 	}
 	else if ( this->type() == ld::Section::typeCode ) {
 		// if FDE broke text not at a symbol, use followOn to keep code together
-		Atom<A>* end = &_endAtoms[-1];
-		for(Atom<A>* p = _beginAtoms; p < end; ++p) {
-			typename Parser<A>::SourceLocation src(p, 0);
-			Atom<A>* nextAtom = &p[1];
-			if ( (p->symbolTableInclusion() == ld::Atom::symbolTableIn) && (nextAtom->symbolTableInclusion() == ld::Atom::symbolTableNotIn) ) {
-				parser.addFixup(src, ld::Fixup::k1of1, ld::Fixup::kindNoneFollowOn, nextAtom);
+		if ( _endAtoms - _beginAtoms > 1 ) {
+			Atom<A>* end = _endAtoms - 1;
+			for(Atom<A>* p = _beginAtoms; p < end; ++p) {
+				typename Parser<A>::SourceLocation src(p, 0);
+				Atom<A>* nextAtom = &p[1];
+				if ( (p->symbolTableInclusion() == ld::Atom::symbolTableIn) && (nextAtom->symbolTableInclusion() == ld::Atom::symbolTableNotIn) ) {
+					parser.addFixup(src, ld::Fixup::k1of1, ld::Fixup::kindNoneFollowOn, nextAtom);
+				}
 			}
 		}
 	}
