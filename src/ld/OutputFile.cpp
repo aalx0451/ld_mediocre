@@ -175,7 +175,6 @@ void OutputFile::write(ld::Internal& state)
 	this->assignAtomAddresses(state);
 	this->buildLINKEDITContent(state);
 	this->updateLINKEDITAddresses(state);
-	//this->dumpAtomsBySection(state, false);
 	this->writeOutputFile(state);
 	this->writeMapFile(state);
 	this->writeJSONEntry(state);
@@ -4185,7 +4184,7 @@ void OutputFile::writeOutputFile(ld::Internal& state)
 	}
 
 	writeAtoms(state, wholeBuffer);
-	
+
 	// compute UUID 
 	if ( _options.UUIDMode() == Options::kUUIDContent )
 		computeContentUUID(state, wholeBuffer);
@@ -4267,180 +4266,201 @@ static bool shouldSetMachoSectionIndex(const ld::Internal::FinalSection* sect)
 
 void OutputFile::partitionSymbolTable(ld::Internal& state)
 {
+	struct SectInfo {
+		ld::Internal::FinalSection* sect;
+		unsigned int machoSectionIndex;
+		bool setMachoSectionIndex;
+	};
+	struct AtomChunk {
+		size_t sectIdx;
+		size_t begin;
+		size_t end;
+		std::vector<const ld::Atom*> locals;
+		std::vector<const ld::Atom*> exports;
+		std::vector<const ld::Atom*> imports;
+		bool usesWeakExt = false;
+		bool reExportsWeak = false;
+	};
+
+	std::vector<SectInfo> sectInfos;
+	sectInfos.reserve(state.sections.size());
+	std::vector<AtomChunk> chunks;
+	chunks.reserve(state.sections.size() + 32);
+
+	constexpr size_t kChunk = 512;
 	unsigned int machoSectionIndex = 0;
 	for (ld::Internal::FinalSection* sect : state.sections) {
-		// record end of last __TEXT section encrypted iPhoneOS apps.
-		if ( _options.makeEncryptable() && (strcmp(sect->segmentName(), "__TEXT") == 0) && (strcmp(sect->sectionName(), "__oslogstring") != 0) ) {
+		if ( _options.makeEncryptable() && (strcmp(sect->segmentName(), "__TEXT") == 0) && (strcmp(sect->sectionName(), "__oslogstring") != 0) )
 			_encryptedTEXTendOffset = pageAlign(sect->fileOffset + sect->size);
-		}
-		bool setMachoSectionIndex = shouldSetMachoSectionIndex(sect);
-		if ( setMachoSectionIndex ) 
+		bool setIdx = shouldSetMachoSectionIndex(sect);
+		if ( setIdx )
 			++machoSectionIndex;
-		for (std::vector<const ld::Atom*>::iterator ait = sect->atoms.begin(); ait != sect->atoms.end(); ++ait) {
-			const ld::Atom* atom = *ait;
-			if ( setMachoSectionIndex )
-				(const_cast<ld::Atom*>(atom))->setMachoSection(machoSectionIndex);
-			else if ( sect->type() == ld::Section::typeMachHeader )
-				(const_cast<ld::Atom*>(atom))->setMachoSection(1); // __mh_execute_header is not in any section by needs n_sect==1
-			else if ( sect->type() == ld::Section::typeLastSection || sect->type() == ld::Section::typeLastContentSection )
-				(const_cast<ld::Atom*>(atom))->setMachoSection(machoSectionIndex); // use section index of previous section
-			else if ( sect->type() == ld::Section::typeFirstSection )
-				(const_cast<ld::Atom*>(atom))->setMachoSection(machoSectionIndex+1); // use section index of next section
-				
-			// in -r mode, clarify symbolTableNotInFinalLinkedImages
-			if ( _options.outputKind() == Options::kObjectFile ) {
-				if ( (_options.architecture() == CPU_TYPE_X86_64)
-				  || (_options.architecture() == CPU_TYPE_ARM64)
+		const size_t si = sectInfos.size();
+		sectInfos.push_back({ sect, machoSectionIndex, setIdx });
+		const size_t n = sect->atoms.size();
+		for (size_t off = 0; off < n; off += kChunk)
+			chunks.push_back({ si, off, std::min(n, off + kChunk), {}, {}, {}, false, false });
+	}
+
+	const bool isObjectFile = (_options.outputKind() == Options::kObjectFile);
+	const bool isDylib = (_options.outputKind() == Options::kDynamicLibrary);
+	const bool needsAnonCStr = isObjectFile && (
+		(_options.architecture() == CPU_TYPE_X86_64) ||
+		(_options.architecture() == CPU_TYPE_ARM64)
 #if SUPPORT_ARCH_arm64_32
-				  || (_options.architecture() == CPU_TYPE_ARM64_32)
+		|| (_options.architecture() == CPU_TYPE_ARM64_32)
 #endif
 #if SUPPORT_ARCH_riscv32
-				  || (_options.architecture() == CPU_TYPE_RISCV32)
+		|| (_options.architecture() == CPU_TYPE_RISCV32)
 #endif
-					) {
-					// .o files need labels on anonymous literal strings
-					if ( (sect->type() == ld::Section::typeCString) && (atom->combine() == ld::Atom::combineByNameAndContent) ) {
-						(const_cast<ld::Atom*>(atom))->setSymbolTableInclusion(ld::Atom::symbolTableIn);
-						_localAtoms.push_back(atom);
-						continue;
-					}
+	);
+	const bool keepPrivateExt = _options.keepPrivateExterns();
+	const bool hasExportMask = _options.hasExportMaskList();
+	const bool removeEH = _options.removeEHLabels();
+	const bool makeTentReal = _options.makeTentativeDefinitionsReal();
+	const bool makeMhLocal = !_options.makeCompressedDyldInfo() && !_options.makeThreadedStartsSection();
+
+	std::mutex warnMu;
+	mediocre::parallelFor(chunks.size(), [&](size_t ci) {
+		AtomChunk& ch = chunks[ci];
+		const SectInfo& sinfo = sectInfos[ch.sectIdx];
+		ld::Internal::FinalSection* sect = sinfo.sect;
+		const auto st = sect->type();
+		const unsigned int sidx = sinfo.machoSectionIndex;
+		const bool setIdx = sinfo.setMachoSectionIndex;
+
+		for (size_t i = ch.begin; i < ch.end; ++i) {
+			const ld::Atom* atom = sect->atoms[i];
+			if ( setIdx )
+				(const_cast<ld::Atom*>(atom))->setMachoSection(sidx);
+			else if ( st == ld::Section::typeMachHeader )
+				(const_cast<ld::Atom*>(atom))->setMachoSection(1);
+			else if ( st == ld::Section::typeLastSection || st == ld::Section::typeLastContentSection )
+				(const_cast<ld::Atom*>(atom))->setMachoSection(sidx);
+			else if ( st == ld::Section::typeFirstSection )
+				(const_cast<ld::Atom*>(atom))->setMachoSection(sidx + 1);
+
+			if ( isObjectFile ) {
+				if ( needsAnonCStr && st == ld::Section::typeCString && atom->combine() == ld::Atom::combineByNameAndContent ) {
+					(const_cast<ld::Atom*>(atom))->setSymbolTableInclusion(ld::Atom::symbolTableIn);
+					ch.locals.push_back(atom);
+					continue;
 				}
-				if ( sect->type() == ld::Section::typeCFI ) {
-					if ( _options.removeEHLabels() )
-						(const_cast<ld::Atom*>(atom))->setSymbolTableInclusion(ld::Atom::symbolTableNotIn);
-					else
-						(const_cast<ld::Atom*>(atom))->setSymbolTableInclusion(ld::Atom::symbolTableIn);
-				}
-				else if ( sect->type() == ld::Section::typeTempAlias ) {
-					assert(_options.outputKind() == Options::kObjectFile);
-					_importedAtoms.push_back(atom);
+				if ( st == ld::Section::typeCFI ) {
+					(const_cast<ld::Atom*>(atom))->setSymbolTableInclusion(removeEH ? ld::Atom::symbolTableNotIn : ld::Atom::symbolTableIn);
+				} else if ( st == ld::Section::typeTempAlias ) {
+					ch.imports.push_back(atom);
 					continue;
 				}
 				if ( atom->symbolTableInclusion() == ld::Atom::symbolTableNotInFinalLinkedImages )
 					(const_cast<ld::Atom*>(atom))->setSymbolTableInclusion(ld::Atom::symbolTableIn);
 			}
 
-			// TEMP work around until <rdar://problem/7702923> goes in
-			if ( (atom->symbolTableInclusion() == ld::Atom::symbolTableInAndNeverStrip)
-				&& (atom->scope() == ld::Atom::scopeLinkageUnit)
-				&& (_options.outputKind() == Options::kDynamicLibrary) ) {
-					(const_cast<ld::Atom*>(atom))->setScope(ld::Atom::scopeGlobal);
+			if ( atom->symbolTableInclusion() == ld::Atom::symbolTableInAndNeverStrip &&
+			     atom->scope() == ld::Atom::scopeLinkageUnit && isDylib ) {
+				(const_cast<ld::Atom*>(atom))->setScope(ld::Atom::scopeGlobal);
 			}
-			
-			// <rdar://problem/6783167> support auto hidden weak symbols: .weak_def_can_be_hidden
-			if ( atom->autoHide() && (_options.outputKind() != Options::kObjectFile) ) {
-				// adding auto-hide symbol to .exp file should keep it global
-				if ( !_options.hasExportMaskList() || !_options.shouldExport(atom->name()) )
+
+			if ( atom->autoHide() && !isObjectFile ) {
+				if ( !hasExportMask || !_options.shouldExport(atom->name()) )
 					(const_cast<ld::Atom*>(atom))->setScope(ld::Atom::scopeLinkageUnit);
 			}
-			
-			// <rdar://problem/8626058> ld should consistently warn when resolvers are not exported
-			if ( (atom->contentType() == ld::Atom::typeResolver) && (atom->scope() == ld::Atom::scopeLinkageUnit) )
+
+			if ( atom->contentType() == ld::Atom::typeResolver && atom->scope() == ld::Atom::scopeLinkageUnit ) {
+				std::lock_guard<std::mutex> lock(warnMu);
 				warning("resolver functions should be external, but '%s' is hidden", atom->name());
-			
-			if ( sect->type() == ld::Section::typeImportProxies ) {
+			}
+
+			if ( st == ld::Section::typeImportProxies ) {
 				if ( atom->combine() == ld::Atom::combineByName )
-					this->usesWeakExternalSymbols = true;
-				// alias proxy is a re-export with a name change, don't import changed name
-				if ( ! atom->isAlias() )
-					_importedAtoms.push_back(atom);
-				// scope of proxies are usually linkage unit, so done
-				// if scope is global, we need to re-export it too
+					ch.usesWeakExt = true;
+				if ( !atom->isAlias() )
+					ch.imports.push_back(atom);
 				if ( atom->scope() == ld::Atom::scopeGlobal ) {
-					_exportedAtoms.push_back(atom);
-					// <rdar://problem/69955069> re-exported weak-def symbol should set MH_WEAK_DEFINES
+					ch.exports.push_back(atom);
 					if ( atom->combine() == ld::Atom::combineByName )
-						this->reExportsWeakDefSymbols = true;
+						ch.reExportsWeak = true;
 				}
 				continue;
 			}
-			if ( atom->symbolTableInclusion() == ld::Atom::symbolTableNotInFinalLinkedImages ) {
-				assert(_options.outputKind() != Options::kObjectFile);
-				continue;  // don't add to symbol table
-			}
-			if ( atom->symbolTableInclusion() == ld::Atom::symbolTableNotIn ) {
-				continue;  // don't add to symbol table
-			}
-			if ( (atom->symbolTableInclusion() == ld::Atom::symbolTableInWithRandomAutoStripLabel) 
-				&& (_options.outputKind() != Options::kObjectFile) ) {
-				continue;  // don't add to symbol table
-			}
-			
-			if ( (atom->definition() == ld::Atom::definitionTentative) && (_options.outputKind() == Options::kObjectFile) ) {
-				if ( _options.makeTentativeDefinitionsReal() ) {
-					// -r -d turns tentative definitions into real def
-					_exportedAtoms.push_back(atom);
-				}
-				else {
-					// in mach-o object files tentative definitions are stored like undefined symbols
-					_importedAtoms.push_back(atom);
-				}
+			const auto incl = atom->symbolTableInclusion();
+			if ( incl == ld::Atom::symbolTableNotInFinalLinkedImages || incl == ld::Atom::symbolTableNotIn )
+				continue;
+			if ( incl == ld::Atom::symbolTableInWithRandomAutoStripLabel && !isObjectFile )
+				continue;
+
+			if ( atom->definition() == ld::Atom::definitionTentative && isObjectFile ) {
+				if ( makeTentReal )
+					ch.exports.push_back(atom);
+				else
+					ch.imports.push_back(atom);
 				continue;
 			}
 
 			switch ( atom->scope() ) {
 				case ld::Atom::scopeTranslationUnit:
 					if ( _options.keepLocalSymbol(atom->name()) ) {
-						_localAtoms.push_back(atom);
-					}
-					else {
-						if ( _options.outputKind() == Options::kObjectFile ) {
-							bool stripSymbol = true;
-							std::vector<const ld::Atom*>::iterator aitNext = ait;
-							aitNext++;
-							if ( aitNext != sect->atoms.end() ) {
-								const ld::Atom* nextAtom = *aitNext;
-								// <rdar://86104825> Do not strip symbol if its alt_entry alias has global visibility
-								if ( _symbolTableAtom->isAltEntry(nextAtom) ) {
-									if ( nextAtom->scope() == ld::Atom::scopeGlobal )
-										stripSymbol = false;
-								}
-							}
-
-							if ( stripSymbol )
-								(const_cast<ld::Atom*>(atom))->setSymbolTableInclusion(ld::Atom::symbolTableInWithRandomAutoStripLabel);
-							_localAtoms.push_back(atom);
+						ch.locals.push_back(atom);
+					} else if ( isObjectFile ) {
+						bool stripSymbol = true;
+						if ( i + 1 < sect->atoms.size() ) {
+							const ld::Atom* nextAtom = sect->atoms[i + 1];
+							if ( _symbolTableAtom->isAltEntry(nextAtom) && nextAtom->scope() == ld::Atom::scopeGlobal )
+								stripSymbol = false;
 						}
-						else
-							(const_cast<ld::Atom*>(atom))->setSymbolTableInclusion(ld::Atom::symbolTableNotIn);
-					}	
+						if ( stripSymbol )
+							(const_cast<ld::Atom*>(atom))->setSymbolTableInclusion(ld::Atom::symbolTableInWithRandomAutoStripLabel);
+						ch.locals.push_back(atom);
+					} else {
+						(const_cast<ld::Atom*>(atom))->setSymbolTableInclusion(ld::Atom::symbolTableNotIn);
+					}
 					break;
 				case ld::Atom::scopeGlobal:
-					_exportedAtoms.push_back(atom);
+					ch.exports.push_back(atom);
 					break;
 				case ld::Atom::scopeLinkageUnit:
-					if ( _options.outputKind() == Options::kObjectFile ) {
-						if ( _options.keepPrivateExterns() ) {
-							if ( atom->symbolTableInclusion() == ld::Atom::symbolTableInWithRandomAutoStripLabel ) {
-								// <rdar://problem/42150005> ld -r should not promote static 'l' labels to hidden
+					if ( isObjectFile ) {
+						if ( keepPrivateExt ) {
+							if ( incl == ld::Atom::symbolTableInWithRandomAutoStripLabel ) {
 								(const_cast<ld::Atom*>(atom))->setScope(ld::Atom::scopeTranslationUnit);
-								_localAtoms.push_back(atom);
+								ch.locals.push_back(atom);
+							} else {
+								ch.exports.push_back(atom);
 							}
-							else {
-								_exportedAtoms.push_back(atom);
-							}
-						}
-						else if ( _options.keepLocalSymbol(atom->name()) ) {
-							_localAtoms.push_back(atom);
-						}
-						else {
+						} else if ( _options.keepLocalSymbol(atom->name()) ) {
+							ch.locals.push_back(atom);
+						} else {
 							(const_cast<ld::Atom*>(atom))->setSymbolTableInclusion(ld::Atom::symbolTableInWithRandomAutoStripLabel);
-							_localAtoms.push_back(atom);
+							ch.locals.push_back(atom);
 						}
-					}
-					else {
-						if ( _options.keepLocalSymbol(atom->name()) ) 
-							_localAtoms.push_back(atom);
-						// <rdar://problem/5804214> ld should never have a symbol in the non-lazy indirect symbol table with index 0
-						// this works by making __mh_execute_header be a local symbol which takes symbol index 0
-						else if ( (atom->symbolTableInclusion() == ld::Atom::symbolTableInAndNeverStrip) && !_options.makeCompressedDyldInfo() && !_options.makeThreadedStartsSection() )
-							_localAtoms.push_back(atom);
+					} else {
+						if ( _options.keepLocalSymbol(atom->name()) )
+							ch.locals.push_back(atom);
+						else if ( incl == ld::Atom::symbolTableInAndNeverStrip && makeMhLocal )
+							ch.locals.push_back(atom);
 						else
 							(const_cast<ld::Atom*>(atom))->setSymbolTableInclusion(ld::Atom::symbolTableNotIn);
 					}
 					break;
 			}
 		}
+	});
+
+	size_t nLoc = 0, nExp = 0, nImp = 0;
+	for (const AtomChunk& ch : chunks) {
+		nLoc += ch.locals.size();
+		nExp += ch.exports.size();
+		nImp += ch.imports.size();
+		if ( ch.usesWeakExt ) this->usesWeakExternalSymbols = true;
+		if ( ch.reExportsWeak ) this->reExportsWeakDefSymbols = true;
+	}
+	_localAtoms.reserve(_localAtoms.size() + nLoc);
+	_exportedAtoms.reserve(_exportedAtoms.size() + nExp);
+	_importedAtoms.reserve(_importedAtoms.size() + nImp);
+	for (const AtomChunk& ch : chunks) {
+		_localAtoms.insert(_localAtoms.end(), ch.locals.begin(), ch.locals.end());
+		_exportedAtoms.insert(_exportedAtoms.end(), ch.exports.begin(), ch.exports.end());
+		_importedAtoms.insert(_importedAtoms.end(), ch.imports.begin(), ch.imports.end());
 	}
 	
 	// <rdar://problem/6978069> ld adds undefined symbol from .exp file to binary
@@ -4469,8 +4489,53 @@ void OutputFile::partitionSymbolTable(ld::Internal& state)
 		_importedAtoms.erase(std::remove_if(_importedAtoms.begin(), _importedAtoms.end(), NotInSet(referencedProxyAtoms)), _importedAtoms.end());			
 	}
 	
-	// sort by name
-	std::sort(_exportedAtoms.begin(), _exportedAtoms.end(), AtomByNameSorter());
+	// Sort exported atoms by name using flat cached keys (avoids virtual name() in comparator).
+	if ( _exportedAtoms.size() > 1 ) {
+		struct NameKey {
+			const char* name;
+			const ld::Atom* atom;
+		};
+		const size_t nExp = _exportedAtoms.size();
+		std::vector<NameKey> keys(nExp);
+		constexpr size_t kSortChunk = 1024;
+		const size_t nExtract = (nExp + kSortChunk - 1) / kSortChunk;
+		mediocre::parallelFor(nExtract, [&](size_t c) {
+			const size_t beg = c * kSortChunk;
+			const size_t end = std::min(nExp, beg + kSortChunk);
+			for (size_t i = beg; i < end; ++i)
+				keys[i] = { _exportedAtoms[i]->name(), _exportedAtoms[i] };
+		});
+		auto cmp = [](const NameKey& a, const NameKey& b) noexcept {
+			return strcmp(a.name, b.name) < 0;
+		};
+		const unsigned threads = mediocre::effectiveThreads();
+		if ( nExp >= 4096 && threads > 1 ) {
+			const size_t nChunks = std::min<size_t>(threads, 8);
+			std::vector<size_t> bounds(nChunks + 1);
+			for (size_t i = 0; i <= nChunks; ++i)
+				bounds[i] = (nExp * i) / nChunks;
+			mediocre::parallelFor(nChunks, [&](size_t c) {
+				std::sort(keys.begin() + static_cast<ptrdiff_t>(bounds[c]),
+				          keys.begin() + static_cast<ptrdiff_t>(bounds[c + 1]), cmp);
+			});
+			for (size_t step = 1; step < nChunks; step *= 2) {
+				const size_t pairs = (nChunks + step * 2 - 1) / (step * 2);
+				mediocre::parallelFor(pairs, [&](size_t p) {
+					const size_t left = p * step * 2;
+					const size_t mid = left + step;
+					if ( mid >= nChunks ) return;
+					const size_t right = std::min(nChunks, mid + step);
+					std::inplace_merge(keys.begin() + static_cast<ptrdiff_t>(bounds[left]),
+					                   keys.begin() + static_cast<ptrdiff_t>(bounds[mid]),
+					                   keys.begin() + static_cast<ptrdiff_t>(bounds[right]), cmp);
+				});
+			}
+		} else {
+			std::sort(keys.begin(), keys.end(), cmp);
+		}
+		for (size_t i = 0; i < nExp; ++i)
+			_exportedAtoms[i] = keys[i].atom;
+	}
 	std::sort(_importedAtoms.begin(), _importedAtoms.end(), AtomByNameSorter());
 
 	std::map<std::string, std::vector<std::string>> addedSymbols;
@@ -7656,12 +7721,14 @@ void OutputFile::synthesizeDebugNotes(ld::Internal& state)
 	if ( _options.debugInfoStripping() == Options::kDebugInfoNone )
 		return;
 	// make a vector of atoms that come from files compiled with dwarf debug info
-	std::set<const ld::Atom*> atomsWithStabs;
-	std::set<const ld::relocatable::File*> filesSeenWithStabs;
+	mediocre::FlatSet<const ld::Atom*> atomsWithStabs;
+	mediocre::FlatSet<const ld::relocatable::File*> filesSeenWithStabs;
+	mediocre::FlatMap<const ld::File*, const ld::relocatable::File*> fileCastCache;
+	const ld::File* curRawFile = nullptr;
 	const ld::relocatable::File* curObjFile = nullptr;
 	bool 						 curObjFileHasDwarf = false;
 	bool 					     curObjFileHasStabs = false;
-	std::map<const ld::relocatable::File*, std::vector<const ld::Atom*>> allStabs;
+	mediocre::FlatMap<const ld::relocatable::File*, std::vector<const ld::Atom*>> allStabs;
 	std::vector<const ld::relocatable::File*> fileOrder;
 	for (const ld::Internal::FinalSection* sect : state.sections) {
 		for (const ld::Atom* atom : sect->atoms) {
@@ -7690,8 +7757,15 @@ void OutputFile::synthesizeDebugNotes(ld::Internal& state)
 			if ( atom->size() == 0 )
 				continue;
 			if ( const ld::File* file = atom->file() ) {
-				if ( file != curObjFile ) {
-					curObjFile         = dynamic_cast<const ld::relocatable::File*>(file);
+				if ( file != curRawFile ) {
+					curRawFile = file;
+					auto cit = fileCastCache.find(file);
+					if ( cit != fileCastCache.end() ) {
+						curObjFile = cit->second;
+					} else {
+						curObjFile = dynamic_cast<const ld::relocatable::File*>(file);
+						fileCastCache.try_emplace(file, curObjFile);
+					}
 					curObjFileHasDwarf = false;
 					curObjFileHasStabs = false;
 					if ( curObjFile != NULL ) {
@@ -7707,7 +7781,7 @@ void OutputFile::synthesizeDebugNotes(ld::Internal& state)
 								break;
 						}
 					}
-					if ( allStabs.count(curObjFile) == 0 )
+					if ( curObjFileHasDwarf && allStabs.find(curObjFile) == allStabs.end() )
 						fileOrder.push_back(curObjFile);
 				}
 				if ( curObjFileHasDwarf ) {
@@ -7721,6 +7795,9 @@ void OutputFile::synthesizeDebugNotes(ld::Internal& state)
 			}
 		}
 	}
+
+	if ( fileOrder.empty() && filesSeenWithStabs.empty() && _options.astFilePaths().empty() )
+		return;
 
 	// sort fileOrder by command line order
 	std::sort(fileOrder.begin(), fileOrder.end(), [](const ld::relocatable::File* lhs, const ld::relocatable::File* rhs) {
@@ -7755,7 +7832,7 @@ void OutputFile::synthesizeDebugNotes(ld::Internal& state)
 	state.stabs.reserve(4096);
 	CStringSet seenFiles;
 
-	char* p = (char*)malloc(fileOrder.size() * PATH_MAX);
+	char* p = fileOrder.empty() ? nullptr : (char*)malloc(fileOrder.size() * PATH_MAX);
 	for (const ld::relocatable::File* atomObjFile : fileOrder ) {
 	  for (const ld::Atom* atom : allStabs[atomObjFile]) {
 		//fprintf(stderr, "debug note for %s\n", atom->name());
@@ -8038,12 +8115,15 @@ void OutputFile::buildLINKEDITContent(ld::Internal& state)
 	// mutates symbolTableInclusion/scope/machoSection on the same atoms.
 	this->synthesizeDebugNotes(state);
 	this->partitionSymbolTable(state);
-
 	uint64_t t1 = wantStats ? mediocre::nowNs() : 0;
 
 	// Phase 2: record symbol table indexes.
 	assignSymbolIndexes(state);
 	uint64_t t2 = wantStats ? mediocre::nowNs() : 0;
+
+	// Run exports trie on the main thread first so its internal parallelFor can use all workers.
+	if ( _exportInfoAtom != nullptr )
+		_exportInfoAtom->encode();
 
 	// Phase 3: build independent LINKEDIT payloads in parallel.
 	const bool hasRelocsOrOpcodes = _hasDyldInfo || _hasSectionRelocations || _hasLocalRelocations || _hasExternalRelocations || _hasThreadedPageStarts;
@@ -8065,8 +8145,6 @@ void OutputFile::buildLINKEDITContent(ld::Internal& state)
 			_splitSegInfoAtom->encode();
 		});
 	}
-	if ( _exportInfoAtom != nullptr )
-		tasks.push_back([&] { runGuarded([&] { _exportInfoAtom->encode(); }); });
 	tasks.push_back([&] {
 		runGuarded([&] {
 			_symbolTableAtom->encode();

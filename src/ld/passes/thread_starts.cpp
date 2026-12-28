@@ -35,6 +35,7 @@
 
 #include "MachOFileAbstraction.hpp"
 #include "Architectures.hpp"
+#include "MediocreRuntime.hpp"
 #include "ld.hpp"
 #include "thread_starts.h"
 
@@ -43,7 +44,7 @@ namespace passes {
 namespace thread_starts {
 
 
-static std::map<const Atom*, uint64_t> sAtomToAddress;
+static mediocre::FlatMap<const Atom*, uint64_t> sAtomToAddress;
 
 
 

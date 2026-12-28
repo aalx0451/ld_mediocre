@@ -31,7 +31,7 @@ SymbolTable::SymbolTable(const Options& opts, std::vector<const ld::Atom*>& ibt,
 	const size_t bucketGuess = std::clamp<size_t>(inputFileCount * 64, 256, 1u << 20);
 	ibt.reserve(bucketGuess);
 	_byNameTable.reserve(bucketGuess);
-	_byNameReverseTable.reserve(bucketGuess);
+	_slotNames.reserve(bucketGuess);
 }
 
 size_t SymbolTable::ContentHash::operator()(const ld::Atom* atom) const noexcept
@@ -433,10 +433,8 @@ void SymbolTable::markCoalescedAway(const ld::Atom* atom)
 void SymbolTable::undefines(std::vector<std::string_view>& undefs)
 {
 	for (size_t slot = 0; slot < _indirectBindingTable.size(); ++slot) {
-		if (_indirectBindingTable[slot] == NULL) {
-			if (auto nameIt = _byNameReverseTable.find(static_cast<IndirectBindingSlot>(slot)); nameIt != _byNameReverseTable.end())
-				undefs.push_back(nameIt->second);
-		}
+		if (_indirectBindingTable[slot] == NULL && slot < _slotNames.size() && !_slotNames[slot].empty())
+			undefs.push_back(_slotNames[slot]);
 	}
 	std::sort(undefs.begin(), undefs.end());
 }
@@ -445,10 +443,8 @@ void SymbolTable::tentativeDefs(std::vector<std::string_view>& tents)
 {
 	for (size_t slot = 0; slot < _indirectBindingTable.size(); ++slot) {
 		const ld::Atom* atom = _indirectBindingTable[slot];
-		if (atom != nullptr && atom->definition() == ld::Atom::definitionTentative) {
-			if (auto nameIt = _byNameReverseTable.find(static_cast<IndirectBindingSlot>(slot)); nameIt != _byNameReverseTable.end())
-				tents.push_back(nameIt->second);
-		}
+		if (atom != nullptr && atom->definition() == ld::Atom::definitionTentative && slot < _slotNames.size() && !_slotNames[slot].empty())
+			tents.push_back(_slotNames[slot]);
 	}
 	std::sort(tents.begin(), tents.end());
 }
@@ -479,7 +475,9 @@ SymbolTable::IndirectBindingSlot SymbolTable::findSlotForName(const std::string_
 	const IndirectBindingSlot slot = static_cast<IndirectBindingSlot>(_indirectBindingTable.size());
 	pos->second = slot;
 	_indirectBindingTable.push_back(NULL);
-	_byNameReverseTable.try_emplace(slot, name);
+	if (_slotNames.size() <= slot)
+		_slotNames.resize(slot + 1);
+	_slotNames[slot] = name;
 	return slot;
 }
 
@@ -498,7 +496,8 @@ void SymbolTable::removeDeadAtoms()
 		const ld::Atom* atom = _indirectBindingTable[kv.second];
 		if (atom != NULL && !atom->live() && !atom->dontDeadStrip()) {
 			_indirectBindingTable[kv.second] = NULL;
-			_byNameReverseTable.erase(kv.second);
+			if (kv.second < _slotNames.size())
+				_slotNames[kv.second] = {};
 			return true;
 		}
 		return false;
@@ -622,8 +621,8 @@ const char* SymbolTable::indirectName(IndirectBindingSlot slot) const
 	const ld::Atom* target = _indirectBindingTable[slot];
 	if (target != NULL)
 		return target->name();
-	if (auto pos = _byNameReverseTable.find(slot); pos != _byNameReverseTable.end())
-		return pos->second.data();
+	if (slot < _slotNames.size() && !_slotNames[slot].empty())
+		return _slotNames[slot].data();
 	assert(0);
 	return NULL;
 }
@@ -652,15 +651,15 @@ void SymbolTable::removeDeadUndefs(std::vector<const ld::Atom*>& allAtoms, const
 		if (atom != nullptr && atom->definition() == ld::Atom::definitionProxy &&
 		    keep.count(atom) == 0 && !atom->isAlias()) {
 			_indirectBindingTable[slot] = NULL;
-			if (auto reverseIt = _byNameReverseTable.find(static_cast<IndirectBindingSlot>(slot)); reverseIt != _byNameReverseTable.end()) {
-				_byNameTable.erase(reverseIt->second);
-				_byNameReverseTable.erase(reverseIt);
+			if (slot < _slotNames.size() && !_slotNames[slot].empty()) {
+				_byNameTable.erase(_slotNames[slot]);
+				_slotNames[slot] = {};
 			}
 			removedProxies.insert(atom);
 		} else if (atom == nullptr) {
-			if (auto reverseIt = _byNameReverseTable.find(static_cast<IndirectBindingSlot>(slot)); reverseIt != _byNameReverseTable.end()) {
-				_byNameTable.erase(reverseIt->second);
-				_byNameReverseTable.erase(reverseIt);
+			if (slot < _slotNames.size() && !_slotNames[slot].empty()) {
+				_byNameTable.erase(_slotNames[slot]);
+				_slotNames[slot] = {};
 			}
 		}
 	}
@@ -674,7 +673,7 @@ void SymbolTable::removeDeadUndefs(std::vector<const ld::Atom*>& allAtoms, const
 
 void SymbolTable::printStatistics()
 {
-	size_t mem = _byNameTable.memoryBytes() + _byNameReverseTable.memoryBytes() +
+	size_t mem = _byNameTable.memoryBytes() + _slotNames.capacity() * sizeof(std::string_view) +
 	             _cstringTable.memoryBytes() + _utf16Table.memoryBytes() +
 	             _literal4Table.memoryBytes() + _literal8Table.memoryBytes() +
 	             _literal16Table.memoryBytes() + _nonLazyPointerTable.memoryBytes() +

@@ -57,6 +57,7 @@ LDFLAGS  += -pthread $(SAN_FLAGS) $(LTO_LDFLAGS)
 C_SRCS := $(sort $(wildcard src/3rd/*.c) src/ld/debugline.c src/ld/libcodedirectory.c)
 CXX_SRCS := $(sort $(wildcard src/ld/*.cpp src/ld/code-sign-blobs/*.cpp src/ld/parsers/*.cpp src/ld/passes/*.cpp src/ld/passes/stubs/*.cpp src/mach_o/*.cpp))
 OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(C_SRCS)) $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(CXX_SRCS))
+DEPS := $(OBJS:.o=.d)
 
 .PHONY: all install clean test
 all: $(TARGET)
@@ -67,11 +68,13 @@ $(TARGET): $(OBJS)
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD_DIR)/%.o: %.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+-include $(DEPS)
 
 install: $(TARGET)
 	install -d $(DESTDIR)$(PREFIX)/bin

@@ -42,6 +42,9 @@
 #include <set>
 #include <map>
 #include <algorithm>
+#include <cstddef>
+#include <mutex>
+#include <new>
 #include <type_traits>
 #include <memory> // ld64-port (std::unique_ptr)
 
@@ -61,6 +64,32 @@ extern void warning(const char* format, ...) __attribute__((format(printf, 1, 2)
 namespace mach_o {
 namespace relocatable {
 
+namespace {
+struct FixupSlabBase;
+struct FixupSlabRegistry {
+	std::mutex mu;
+	std::vector<FixupSlabBase*> slabs;
+};
+FixupSlabRegistry& fixupSlabRegistry() {
+	static FixupSlabRegistry* reg = new FixupSlabRegistry();
+	return *reg;
+}
+struct FixupSlabBase {
+	FixupSlabBase() {
+		auto& reg = fixupSlabRegistry();
+		std::lock_guard<std::mutex> lock(reg.mu);
+		reg.slabs.push_back(this);
+	}
+	virtual ~FixupSlabBase() {
+		auto& reg = fixupSlabRegistry();
+		std::lock_guard<std::mutex> lock(reg.mu);
+		auto it = std::find(reg.slabs.begin(), reg.slabs.end(), this);
+		if (it != reg.slabs.end())
+			reg.slabs.erase(it);
+	}
+	virtual void release() noexcept = 0;
+};
+} // namespace
 
 // forward reference
 template <typename A> class Parser;
@@ -75,8 +104,9 @@ class File : public ld::relocatable::File
 public:
 											File(const char* p, time_t mTime, const uint8_t* content, ld::File::Ordinal ord) :
 												ld::relocatable::File(p,mTime,ord), _fileContent(content),
-												_sectionsArray(NULL), _atomsArray(NULL),
+												_sectionsArray(NULL), _atomsArray(NULL), _aliasAtomsArray(NULL),
 												_sectionsArrayCount(0), _atomsArrayCount(0), _aliasAtomsArrayCount(0),
+												_fixupsData(NULL), _fixupsCount(0),
 												_debugInfoKind(ld::relocatable::File::kDebugInfoNone),
 												_dwarfTranslationUnitPath(NULL), 
 												_dwarfDebugInfoSect(NULL), _dwarfDebugAbbrevSect(NULL), 
@@ -137,7 +167,8 @@ private:
 	uint32_t								_sectionsArrayCount;
 	uint32_t								_atomsArrayCount;
 	uint32_t								_aliasAtomsArrayCount;
-	std::vector<ld::Fixup>					_fixups;
+	ld::Fixup*								_fixupsData;
+	uint32_t								_fixupsCount;
 	std::vector<ld::Atom::UnwindInfo>		_unwindInfos;
 	std::vector<ld::Atom::LineInfo>			_lineInfos;
 	std::vector<ld::relocatable::File::Stab>_stabs;
@@ -764,8 +795,8 @@ public:
 															{ if ( _hash == 0 ) _hash = sect().contentHash(this, ind); return _hash; }
 	virtual bool								canCoalesceWith(const ld::Atom& rhs, const ld::IndirectBindingTable& ind) const 
 															{ return sect().canCoalesceWith(this, rhs, ind); }
-	virtual ld::Fixup::iterator					fixupsBegin() const	{ return machofile()._fixups.data() + _fixupsStartIndex; }
-	virtual ld::Fixup::iterator					fixupsEnd()	const	{ return machofile()._fixups.data() + (_fixupsStartIndex+_fixupsCount); }
+	virtual ld::Fixup::iterator					fixupsBegin() const	{ return machofile()._fixupsData + _fixupsStartIndex; }
+	virtual ld::Fixup::iterator					fixupsEnd()	const	{ return machofile()._fixupsData + (_fixupsStartIndex+_fixupsCount); }
 	virtual ld::Atom::UnwindInfo::iterator		beginUnwind() const	{ return machofile()._unwindInfos.data() + _unwindInfoStartIndex; }
 	virtual ld::Atom::UnwindInfo::iterator		endUnwind()	const	{ return machofile()._unwindInfos.data() + (_unwindInfoStartIndex+_unwindInfoCount);  }
 	virtual ld::Atom::LineInfo::iterator		beginLineInfo() const{ return machofile()._lineInfos.data() + _lineInfoStartIndex; }
@@ -881,7 +912,7 @@ void Atom<A>::setFixupsRange(uint32_t startIndex, uint32_t count)
 		throwf("too many fixups in function %s", this->name());
 	if ( startIndex >= (1 << kFixupStartIndexBits) ) 
 		throwf("too many fixups in file");
-	assert(((startIndex+count) <= sect().file()._fixups.size()) && "fixup index out of range");
+	assert(((startIndex+count) <= sect().file()._fixupsCount) && "fixup index out of range");
 	_fixupsStartIndex = startIndex; 
 	_fixupsCount = count; 
 }
@@ -1321,8 +1352,79 @@ private:
 	uint8_t										_maxDefaultCommonAlignment;
 	unsigned int								_stubsSectionNum;
 	const macho_section<P>*						_stubsMachOSection;
+	template <typename T>
+	struct FixupSlab : public FixupSlabBase {
+		static_assert(std::is_trivially_destructible_v<T>);
+		static_assert(alignof(T) <= alignof(std::max_align_t));
+		static constexpr size_t kChunkItems = 4096;
+		static constexpr size_t kMaxRetainedChunks = 4; // ~384 KiB per worker thread during parse
+		struct Chunk {
+			T* data;
+			size_t used;
+		};
+		std::vector<Chunk> chunks;
+		size_t curChunk = 0;
+
+		~FixupSlab() override {
+			release();
+		}
+		void release() noexcept override {
+			for (auto& c : chunks)
+				std::free(c.data);
+			std::vector<Chunk>().swap(chunks);
+			curChunk = 0;
+		}
+		void reset() noexcept {
+			for (size_t i = 0; i < chunks.size(); ++i)
+				chunks[i].used = 0;
+			curChunk = 0;
+			while (chunks.size() > kMaxRetainedChunks) {
+				std::free(chunks.back().data);
+				chunks.pop_back();
+			}
+		}
+		void push_back(const T& item) {
+			if (chunks.empty() || chunks[curChunk].used == kChunkItems) {
+				if (!chunks.empty() && curChunk + 1 < chunks.size()) {
+					++curChunk;
+				} else {
+					T* mem = static_cast<T*>(std::malloc(kChunkItems * sizeof(T)));
+					if (!mem)
+						throw std::bad_alloc();
+					if (!chunks.empty())
+						++curChunk;
+					chunks.push_back({mem, 0});
+				}
+			}
+			chunks[curChunk].data[chunks[curChunk].used++] = item;
+		}
+		template <typename Fn>
+		void forEach(Fn&& fn) const {
+			if (chunks.empty())
+				return;
+			for (size_t ci = 0; ci <= curChunk; ++ci) {
+				const Chunk& c = chunks[ci];
+				for (size_t i = 0; i < c.used; ++i)
+					fn(c.data[i]);
+			}
+		}
+		size_t size() const noexcept {
+			if (chunks.empty())
+				return 0;
+			size_t total = 0;
+			for (size_t ci = 0; ci <= curChunk; ++ci)
+				total += chunks[ci].used;
+			return total;
+		}
+	};
+
+	static FixupSlab<FixupInAtom>& threadFixupSlab() {
+		static thread_local FixupSlab<FixupInAtom> slab;
+		return slab;
+	}
+
 	std::vector<const char*>					_dtraceProviderInfo;
-	std::vector<FixupInAtom>					_allFixups;
+	FixupSlab<FixupInAtom>&						_allFixups = threadFixupSlab();
 #if SUPPORT_ARCH_arm64e
 	bool										_supportsAuthenticatedPointers;
 #endif
@@ -1912,6 +2014,14 @@ bool __builtin_mul_overflow(uint32_t a, uint32_t b, T *r)
 }
 #endif
 
+struct ScopedMallocGuard {
+	void* ptr = nullptr;
+	explicit ScopedMallocGuard(void* p = nullptr) : ptr(p) {}
+	~ScopedMallocGuard() { std::free(ptr); }
+	ScopedMallocGuard(const ScopedMallocGuard&) = delete;
+	ScopedMallocGuard& operator=(const ScopedMallocGuard&) = delete;
+};
+
 #define STACK_ALLOC_IF_SMALL(_type, _name, _actual_count, _maxCount) \
 	_type*  _name = NULL;   \
 	uint32_t _name##_count = 1; \
@@ -1925,6 +2035,7 @@ bool __builtin_mul_overflow(uint32_t a, uint32_t b, T *r)
 	} \
 	else \
 		_name##_count = _actual_count; \
+	ScopedMallocGuard _name##_guard(_name); \
 	_type _name##_buffer[_name##_stack_count]; \
 	if ( _name == NULL ) \
 		_name = _name##_buffer;
@@ -2081,7 +2192,13 @@ ld::relocatable::File* Parser<A>::parse(const ParserOptions& opts)
 		computedAtomCount += count;
 	}
 	//fprintf(stderr, "allocating %d atoms * sizeof(Atom<A>)=%ld, sizeof(ld::Atom)=%ld\n", computedAtomCount, sizeof(Atom<A>), sizeof(ld::Atom));
-	_file->_atomsArray = new uint8_t[computedAtomCount*sizeof(Atom<A>)];
+	static_assert(alignof(Atom<A>) <= alignof(std::max_align_t));
+	_file->_atomsArray = NULL;
+	if ( computedAtomCount != 0 ) {
+		_file->_atomsArray = static_cast<uint8_t*>(std::malloc(computedAtomCount * sizeof(Atom<A>)));
+		if ( !_file->_atomsArray )
+			throw std::bad_alloc();
+	}
 	_file->_atomsArrayCount = 0;
 	
 	// have each section append atoms to _atomsArray
@@ -2097,8 +2214,8 @@ ld::relocatable::File* Parser<A>::parse(const ParserOptions& opts)
 	assert( _file->_atomsArrayCount == computedAtomCount && "more atoms allocated than expected");
 
 	
-	// have each section add all fix-ups for its atoms
-	_allFixups.reserve(computedAtomCount*5);
+	// Reuse thread-local chunked fixup slab to avoid per-file over-reservation and doubling copies.
+	_allFixups.reset();
 	for (uint32_t i=0; i < sectionsCount; ++i )
 		sections[i]->makeFixups(*this, cfis);
 	
@@ -2113,17 +2230,23 @@ ld::relocatable::File* Parser<A>::parse(const ParserOptions& opts)
 		p += sizeof(Atom<A>);
 	}
 	assert(fixupOffset == _allFixups.size());
-	_file->_fixups.resize(fixupOffset);
-	
-	// copy each fixup for each atom 
-	for(typename std::vector<FixupInAtom>::iterator it=_allFixups.begin(); it != _allFixups.end(); ++it) {
-		uint32_t slot = it->atom->_fixupsStartIndex + it->atom->_fixupsCount;
-		_file->_fixups[slot] = it->fixup;
-		it->atom->_fixupsCount++;
+	static_assert(std::is_trivially_destructible_v<ld::Fixup>);
+	static_assert(alignof(ld::Fixup) <= alignof(std::max_align_t));
+	_file->_fixupsCount = fixupOffset;
+	_file->_fixupsData = NULL;
+	if ( fixupOffset != 0 ) {
+		_file->_fixupsData = static_cast<ld::Fixup*>(std::malloc(fixupOffset * sizeof(ld::Fixup)));
+		if ( !_file->_fixupsData )
+			throw std::bad_alloc();
 	}
-	
-	// done with temp vector
-	_allFixups.clear();
+
+	// scatter fixups into exact-fit slab (no zero-fill resize)
+	_allFixups.forEach([&](const FixupInAtom& item) {
+		uint32_t slot = item.atom->_fixupsStartIndex + item.atom->_fixupsCount;
+		_file->_fixupsData[slot] = item.fixup;
+		item.atom->_fixupsCount++;
+	});
+	_allFixups.reset();
 
 	// add unwind info
 	_file->_unwindInfos.reserve(countOfFDEs+countOfCUs);
@@ -2175,8 +2298,11 @@ ld::relocatable::File* Parser<A>::parse(const ParserOptions& opts)
 	_file->_aliasAtomsArray = NULL;
 	_file->_aliasAtomsArrayCount = 0;
 	if ( _indirectSymbolCount != 0 ) {
+		static_assert(alignof(AliasAtom) <= alignof(std::max_align_t));
 		_file->_aliasAtomsArrayCount = _indirectSymbolCount;
-		_file->_aliasAtomsArray = new uint8_t[_file->_aliasAtomsArrayCount*sizeof(AliasAtom)];
+		_file->_aliasAtomsArray = static_cast<uint8_t*>(std::malloc(_file->_aliasAtomsArrayCount * sizeof(AliasAtom)));
+		if ( !_file->_aliasAtomsArray )
+			throw std::bad_alloc();
 		this->appendAliasAtoms(_file->_aliasAtomsArray);
 	}
 	
@@ -2966,7 +3092,10 @@ void Parser<A>::makeSections()
 	}
 
 	// allocate one block for all Section objects as well as pointers to each
-	uint8_t* space = new uint8_t[totalSectionsSize+count*sizeof(Section<A>*)];
+	static_assert(alignof(Section<A>*) <= alignof(std::max_align_t));
+	uint8_t* space = static_cast<uint8_t*>(std::malloc(totalSectionsSize + count * sizeof(Section<A>*)));
+	if ( !space )
+		throw std::bad_alloc();
 	_file->_sectionsArray = (Section<A>**)space;
 	_file->_sectionsArrayCount = count;
 	Section<A>** objects = _file->_sectionsArray;
@@ -4610,8 +4739,10 @@ bool Parser<A>::read_comp_unit(const char ** name, const char ** comp_dir,
 template <typename A>
 File<A>::~File()
 {
-	free(_sectionsArray);
-	free(_atomsArray);
+	std::free(_sectionsArray);
+	std::free(_atomsArray);
+	std::free(_aliasAtomsArray);
+	std::free(_fixupsData);
 }
 
 template <typename A>
@@ -9266,6 +9397,14 @@ ld::relocatable::File* parse(const uint8_t* fileContent, uint64_t fileLength,
 	}
 
 	return NULL;
+}
+
+void releaseThreadLocalSlabs()
+{
+	auto& reg = fixupSlabRegistry();
+	std::lock_guard<std::mutex> lock(reg.mu);
+	for (FixupSlabBase* slab : reg.slabs)
+		slab->release();
 }
 
 //

@@ -74,7 +74,7 @@ private:
 
 
 namespace {
-    typedef std::unordered_map<const ld::Atom*, unsigned long> CachedHashes;
+    typedef mediocre::FlatMap<const ld::Atom*, unsigned long> CachedHashes;
 
     ld::Internal*   sState = nullptr;
     CachedHashes    sSavedHashes;

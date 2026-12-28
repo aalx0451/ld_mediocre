@@ -59,6 +59,8 @@ struct ParserOptions {
 extern ld::relocatable::File* parse(const uint8_t* fileContent, uint64_t fileLength, 
 									const char* path, time_t modTime, ld::File::Ordinal ordinal, 
 									const ParserOptions& opts);
+
+extern void releaseThreadLocalSlabs();
 									
 extern bool isObjectFile(const uint8_t* fileContent, uint64_t fileLength, const ParserOptions& opts);
 

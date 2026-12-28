@@ -128,6 +128,7 @@ public:
                     struct Export { std::string_view name; uint64_t offset=0; uint64_t flags=0; uint64_t other=0; std::string_view importName; };
                     using Getter = std::function<Export(size_t index)>;
                     ExportsTrie(size_t exportsCount, Getter);
+                    ExportsTrie(const std::vector<Export>& exports);
 
 private:
     WriterEntry    exportToEntry(const Export&, std::vector<uint8_t>& tempBuffer);

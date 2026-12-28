@@ -1028,6 +1028,7 @@ InputFiles::InputFiles(Options& opts)
 			_inputFiles[index] = new IgnoredFile(files[index].path, files[index].modTime, files[index].ordinal, ld::File::Other);
 		}
 	});
+	mach_o::relocatable::releaseThreadLocalSlabs();
 	if ( firstError != nullptr )
 		throw firstError;
 

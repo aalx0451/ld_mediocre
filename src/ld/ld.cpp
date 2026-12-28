@@ -173,6 +173,8 @@ private:
 	using SectionInToOut = mediocre::FlatMap<const ld::Section*, FinalSection*, SectionHash, SectionEquals>;
 
 	SectionInToOut			_sectionInToFinalMap;
+	const ld::Section*		_lastInputSection = nullptr;
+	FinalSection*			_lastFinalSection = nullptr;
 	const Options&			_options;
 	bool					_atomsOrderedInSections;
 	mediocre::FlatMap<const ld::Atom*, const char*> _pendingSegMove;
@@ -924,12 +926,17 @@ ld::Internal::FinalSection* InternalState::getFinalSection(const char* seg, cons
 }
 
 ld::Internal::FinalSection* InternalState::getFinalSection(const ld::Section& inputSection)
-{	
+{
+	if ( _lastInputSection == &inputSection )
+		return _lastFinalSection;
+
 	const ld::Section* baseForFinalSection = &inputSection;
 	
 	// see if input section already has a FinalSection
 	SectionInToOut::iterator pos = _sectionInToFinalMap.find(&inputSection);
 	if ( pos != _sectionInToFinalMap.end() ) {
+		_lastInputSection = &inputSection;
+		_lastFinalSection = pos->second;
 		return pos->second;
 	}
 
@@ -1573,6 +1580,7 @@ int main(int argc, const char* argv[])
 		statistics.startResolver = mediocre::nowNs();
 		ld::tool::Resolver& resolver = *(new ld::tool::Resolver(options, inputFiles, state));
 		resolver.resolve();
+		mach_o::relocatable::releaseThreadLocalSlabs();
 
 		// add dylibs used
 		statistics.startDylibs = mediocre::nowNs();
@@ -1590,18 +1598,18 @@ int main(int argc, const char* argv[])
 		ld::passes::huge::doPass(options, state);
 		ld::passes::got::doPass(options, state);
 		ld::passes::tlvp::doPass(options, state);
-		ld::passes::dylibs::doPass(options, state);	// must be after stubs and GOT passes
+		ld::passes::dylibs::doPass(options, state);
 		ld::passes::dedup::doPass(options, state);
-		ld::passes::order::doPass(options, state); // must run after code dedup, so that deduplicated aliases are sorted
+		ld::passes::order::doPass(options, state);
 		state.markAtomsOrdered();
-		ld::passes::branch_shim::doPass(options, state);	// must be after stubs
-		ld::passes::branch_island::doPass(options, state);	// must be after stubs and order pass
+		ld::passes::branch_shim::doPass(options, state);
+		ld::passes::branch_island::doPass(options, state);
 		ld::passes::dtrace::doPass(options, state);
-		ld::passes::compact_unwind::doPass(options, state);  // must be after order pass
+		ld::passes::compact_unwind::doPass(options, state);
 
 		// Sort again so that we get the segments in order.
 		state.sortSections();
-		ld::passes::thread_starts::doPass(options, state);  // must be after dylib
+		ld::passes::thread_starts::doPass(options, state);
 
 		// sort final sections
 		state.sortSections();

@@ -683,8 +683,86 @@ void Layout::doPass()
 				break;
 		}
 
-		if ( needsSort ) {
-			if ( log ) fprintf(stderr, "sorting section %s\n", sect->sectionName());
+		if ( needsSort && sect->atoms.size() > 1 ) {
+			const size_t n = sect->atoms.size();
+			if ( !_haveOrderFile ) {
+				struct SortKey {
+					ld::File::Ordinal ordinal;
+					uint64_t objAddr;
+					const ld::Atom* atom;
+					uint8_t  rank;
+				};
+				auto makeKey = [](const ld::Atom* a) noexcept -> SortKey {
+					const auto ct = a->contentType();
+					uint8_t rank = 2; // normal
+					if ( ct == ld::Atom::typeSectionStart )
+						rank = 0;
+					else if ( ct == ld::Atom::typeSectionEnd )
+						rank = 5;
+					else if ( a->definition() == ld::Atom::definitionTentative )
+						rank = 4;
+					else if ( a->cold() )
+						rank = 3;
+					const ld::File* f = a->file();
+					const ld::File::Ordinal ord = (f != nullptr) ? f->ordinal() : ld::File::Ordinal::NullOrdinal();
+					return { ord, a->objectAddress(), a, rank };
+				};
+
+				bool hasAlias = false;
+				bool alreadySorted = true;
+				SortKey prev{ ld::File::Ordinal::NullOrdinal(), 0, nullptr, 0 };
+				for (size_t i = 0; i < n; ++i) {
+					const ld::Atom* a = sect->atoms[i];
+					if ( a->isAlias() ) {
+						hasAlias = true;
+						break;
+					}
+					SortKey cur = makeKey(a);
+					if ( i > 0 ) {
+						if ( cur.rank < prev.rank ||
+						     (cur.rank == prev.rank && cur.ordinal < prev.ordinal) ||
+						     (cur.rank == prev.rank && !(cur.ordinal != prev.ordinal) &&
+						      cur.rank != 4 && cur.objAddr < prev.objAddr) ) {
+							alreadySorted = false;
+							break;
+						}
+						if ( cur.rank == prev.rank && !(cur.ordinal != prev.ordinal) &&
+						     (cur.rank == 4 || cur.objAddr == prev.objAddr) ) {
+							if ( a->getUserVisibleName() < prev.atom->getUserVisibleName() ) {
+								alreadySorted = false;
+								break;
+							}
+						}
+					}
+					prev = cur;
+				}
+
+				if ( !hasAlias ) {
+					if ( alreadySorted )
+						return;
+					std::vector<SortKey> keys(n);
+					for (size_t i = 0; i < n; ++i)
+						keys[i] = makeKey(sect->atoms[i]);
+					std::sort(keys.begin(), keys.end(), [](const SortKey& l, const SortKey& r) {
+						if ( l.atom == r.atom ) return false;
+						if ( l.rank == 0 ) return true;
+						if ( r.rank == 0 ) return false;
+						if ( l.rank == 5 ) return false;
+						if ( r.rank == 5 ) return true;
+						const bool lt = (l.rank == 4), rt = (r.rank == 4);
+						if ( lt != rt ) return rt;
+						const bool lc = (l.rank == 3), rc = (r.rank == 3);
+						if ( lc != rc ) return rc;
+						if ( l.ordinal != r.ordinal ) return l.ordinal < r.ordinal;
+						if ( lt && rt ) return l.atom->getUserVisibleName() < r.atom->getUserVisibleName();
+						if ( l.objAddr != r.objAddr ) return l.objAddr < r.objAddr;
+						return l.atom->getUserVisibleName() < r.atom->getUserVisibleName();
+					});
+					for (size_t i = 0; i < n; ++i)
+						sect->atoms[i] = keys[i].atom;
+					return;
+				}
+			}
 
 			// split atoms into regular and alias
 			auto aliasIt = std::stable_partition(sect->atoms.begin(), sect->atoms.end(), [](const Atom* a) {

@@ -32,6 +32,7 @@
 #include <vector>
 #include <map>
 
+#include "MediocreRuntime.hpp"
 #include "ld.hpp"
 #include "tlvp.h"
 
@@ -117,14 +118,28 @@ void doPass(const Options& opts, ld::Internal& internal)
 
 	const unsigned ptrSize = (opts.architecture() == CPU_TYPE_ARM64_32) ? 4 : 8;
 
-	// walk all atoms and fixups looking for TLV references and add them to list
-	std::vector<TlVReferenceCluster>	references;
-	for (std::vector<ld::Internal::FinalSection*>::iterator sit=internal.sections.begin(); sit != internal.sections.end(); ++sit) {
-		ld::Internal::FinalSection* sect = *sit;
-		for (std::vector<const ld::Atom*>::iterator ait=sect->atoms.begin(); ait != sect->atoms.end(); ++ait) {
-			const ld::Atom* atom = *ait;
+	struct TlvChunk {
+		ld::Internal::FinalSection* sect;
+		size_t begin;
+		size_t end;
+		std::vector<TlVReferenceCluster> refs;
+		const char* errAtom = nullptr;
+	};
+	constexpr size_t kChunk = 512;
+	std::vector<TlvChunk> chunks;
+	chunks.reserve(internal.sections.size() + 32);
+	for (ld::Internal::FinalSection* sect : internal.sections) {
+		const size_t n = sect->atoms.size();
+		for (size_t off = 0; off < n; off += kChunk)
+			chunks.push_back({ sect, off, std::min(n, off + kChunk), {}, nullptr });
+	}
+	const bool canUseTLV = opts.canUseThreadLocalVariables();
+	mediocre::parallelFor(chunks.size(), [&](size_t ci) {
+		TlvChunk& ch = chunks[ci];
+		for (size_t i = ch.begin; i < ch.end; ++i) {
+			const ld::Atom* atom = ch.sect->atoms[i];
 			TlVReferenceCluster ref;
-			for (ld::Fixup::iterator fit = atom->fixupsBegin(), end=atom->fixupsEnd(); fit != end; ++fit) {
+			for (ld::Fixup::iterator fit = atom->fixupsBegin(), end = atom->fixupsEnd(); fit != end; ++fit) {
 				if ( fit->firstInCluster() ) {
 					ref.targetOfTLV = NULL;
 					ref.fixupWithTarget = NULL;
@@ -139,8 +154,8 @@ void doPass(const Options& opts, ld::Internal& internal)
 						ref.targetOfTLV = fit->u.target;
 						ref.fixupWithTarget = fit;
 						break;
-                    default:
-                        break;    
+					default:
+						break;
 				}
 				switch ( fit->kind ) {
 					case ld::Fixup::kindStoreTargetAddressX86PCRel32TLVLoad:
@@ -157,53 +172,51 @@ void doPass(const Options& opts, ld::Internal& internal)
 						break;
 				}
 				if ( fit->lastInCluster() && (ref.fixupWithTLVStore != NULL) ) {
-					ref.optimizable = optimizable(opts, ref.targetOfTLV);
-					if (log) fprintf(stderr, "found reference to TLV at %s+0x%X to %s\n", 
-									atom->name(), ref.fixupWithTLVStore->offsetInAtom, ref.targetOfTLV->name());
-					if ( ! opts.canUseThreadLocalVariables() ) {
-						throwf("targeted OS version does not support use of thread local variables in %s", atom->name());
+					if ( !canUseTLV ) {
+						if ( !ch.errAtom )
+							ch.errAtom = atom->name();
+						return;
 					}
-					references.push_back(ref);
+					ref.optimizable = optimizable(opts, ref.targetOfTLV);
+					ch.refs.push_back(ref);
 				}
 			}
 		}
+	});
+	std::vector<TlVReferenceCluster> references;
+	for (const TlvChunk& ch : chunks) {
+		if ( ch.errAtom )
+			throwf("targeted OS version does not support use of thread local variables in %s", ch.errAtom);
+		references.insert(references.end(), ch.refs.begin(), ch.refs.end());
 	}
+	if ( references.empty() )
+		return;
 	
 	// compute which TLV references will be weak_imports
-	std::map<const ld::Atom*,bool>		weakImportMap;
-	for(std::vector<TlVReferenceCluster>::iterator it=references.begin(); it != references.end(); ++it) {
+	mediocre::FlatMap<const ld::Atom*, bool> weakImportMap;
+	for (auto it = references.begin(); it != references.end(); ++it) {
 		if ( !it->optimizable ) {
-			// record weak_import attribute
-			std::map<const ld::Atom*,bool>::iterator pos = weakImportMap.find(it->targetOfTLV);
+			auto pos = weakImportMap.find(it->targetOfTLV);
 			if ( pos == weakImportMap.end() ) {
-				// target not in weakImportMap, so add
 				weakImportMap[it->targetOfTLV] = it->fixupWithTarget->weakImport;
-			}
-			else {
-				// target in weakImportMap, check for weakness mismatch
-				if ( pos->second != it->fixupWithTarget->weakImport ) {
-					// found mismatch
-					switch ( opts.weakReferenceMismatchTreatment() ) {
-						case Options::kWeakReferenceMismatchError:
-							throwf("mismatching weak references for symbol: %s", it->targetOfTLV->name());
-						case Options::kWeakReferenceMismatchWeak:
-							pos->second = true;
-							break;
-						case Options::kWeakReferenceMismatchNonWeak:
-							pos->second = false;
-							break;
-					}
+			} else if ( pos->second != it->fixupWithTarget->weakImport ) {
+				switch ( opts.weakReferenceMismatchTreatment() ) {
+					case Options::kWeakReferenceMismatchError:
+						throwf("mismatching weak references for symbol: %s", it->targetOfTLV->name());
+					case Options::kWeakReferenceMismatchWeak:
+						pos->second = true;
+						break;
+					case Options::kWeakReferenceMismatchNonWeak:
+						pos->second = false;
+						break;
 				}
 			}
 		}
 	}
 
-	// create TLV pointers for TLV references that cannot be optimized
-	std::map<const ld::Atom*,ld::Atom*> variableToPointerMap;
-	for(std::map<const ld::Atom*,bool>::iterator it=weakImportMap.begin(); it != weakImportMap.end(); ++it) {
-		std::map<const ld::Atom*,ld::Atom*>::iterator pos = variableToPointerMap.find(it->first);
-		if ( pos == variableToPointerMap.end() ) {
-			if (log) fprintf(stderr, "make TLV pointer for %s\n", it->first->name());
+	mediocre::FlatMap<const ld::Atom*, ld::Atom*> variableToPointerMap;
+	for (auto it = weakImportMap.begin(); it != weakImportMap.end(); ++it) {
+		if ( variableToPointerMap.find(it->first) == variableToPointerMap.end() ) {
 			if ( it->first->contentType() != ld::Atom::typeTLV )
 				throwf("illegal thread local variable reference to regular symbol %s", it->first->name());
 			TLVEntryAtom* tlvp = new TLVEntryAtom(internal, it->first, it->second, ptrSize);

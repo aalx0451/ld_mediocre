@@ -127,7 +127,7 @@ private:
 	const Options& _options;
 	mediocre::Arena _arena;
 	NameToSlot _byNameTable;
-	SlotToName _byNameReverseTable;
+	std::vector<std::string_view> _slotNames;
 	ContentToSlot _literal4Table;
 	ContentToSlot _literal8Table;
 	ContentToSlot _literal16Table;

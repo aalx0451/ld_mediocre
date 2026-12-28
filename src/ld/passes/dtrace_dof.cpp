@@ -28,6 +28,7 @@
 #include <unistd.h>
 #include <dlfcn.h>
 
+#include "MediocreRuntime.hpp"
 #include "ld.hpp"
 #include "MachOFileAbstraction.hpp"
 #include "dtrace_dof.h"
@@ -123,38 +124,58 @@ void doPass(const Options& opts, ld::Internal& internal)
 	if ( ! opts.generateDtraceDOF() )
 		return;
 
-	// scan all atoms looking for dtrace probes
-	std::vector<DTraceProbeInfo>					probeSites;
-	std::vector<DTraceProbeInfo>					isEnabledSites;
-	Map<const ld::Atom*, CStringSet>			atomToDtraceTypes;
-	for (std::vector<ld::Internal::FinalSection*>::iterator sit=internal.sections.begin(); sit != internal.sections.end(); ++sit) {
-		ld::Internal::FinalSection* sect = *sit;
-		if ( sect->type() != ld::Section::typeCode ) 
+	struct DtChunk {
+		ld::Internal::FinalSection* sect;
+		size_t begin;
+		size_t end;
+		std::vector<DTraceProbeInfo> probes;
+		std::vector<DTraceProbeInfo> isEnabled;
+		std::vector<std::pair<const ld::Atom*, const char*>> extras;
+	};
+	constexpr size_t kChunk = 512;
+	std::vector<DtChunk> chunks;
+	for (ld::Internal::FinalSection* sect : internal.sections) {
+		if ( sect->type() != ld::Section::typeCode )
 			continue;
-		for (std::vector<const ld::Atom*>::iterator ait=sect->atoms.begin();  ait != sect->atoms.end(); ++ait) {
-			const ld::Atom* atom = *ait;
-			for (ld::Fixup::iterator fit = atom->fixupsBegin(), end=atom->fixupsEnd(); fit != end; ++fit) {
+		const size_t n = sect->atoms.size();
+		for (size_t off = 0; off < n; off += kChunk)
+			chunks.push_back({ sect, off, std::min(n, off + kChunk), {}, {}, {} });
+	}
+	mediocre::parallelFor(chunks.size(), [&](size_t ci) {
+		DtChunk& ch = chunks[ci];
+		for (size_t i = ch.begin; i < ch.end; ++i) {
+			const ld::Atom* atom = ch.sect->atoms[i];
+			for (ld::Fixup::iterator fit = atom->fixupsBegin(), end = atom->fixupsEnd(); fit != end; ++fit) {
 				switch ( fit->kind ) {
 					case ld::Fixup::kindStoreX86DtraceCallSiteNop:
 					case ld::Fixup::kindStoreARMDtraceCallSiteNop:
 					case ld::Fixup::kindStoreThumbDtraceCallSiteNop:
 					case ld::Fixup::kindStoreARM64DtraceCallSiteNop:
-						probeSites.push_back(DTraceProbeInfo(atom, fit->offsetInAtom, fit->u.name));
+						ch.probes.push_back(DTraceProbeInfo(atom, fit->offsetInAtom, fit->u.name));
 						break;
 					case ld::Fixup::kindStoreX86DtraceIsEnableSiteClear:
 					case ld::Fixup::kindStoreARMDtraceIsEnableSiteClear:
 					case ld::Fixup::kindStoreThumbDtraceIsEnableSiteClear:
 					case ld::Fixup::kindStoreARM64DtraceIsEnableSiteClear:
-						isEnabledSites.push_back(DTraceProbeInfo(atom, fit->offsetInAtom, fit->u.name));
+						ch.isEnabled.push_back(DTraceProbeInfo(atom, fit->offsetInAtom, fit->u.name));
 						break;
 					case ld::Fixup::kindDtraceExtra:
-						atomToDtraceTypes[atom].insert(fit->u.name);
+						ch.extras.emplace_back(atom, fit->u.name);
 						break;
 					default:
 						break;
 				}
 			}
 		}
+	});
+	std::vector<DTraceProbeInfo> probeSites;
+	std::vector<DTraceProbeInfo> isEnabledSites;
+	Map<const ld::Atom*, CStringSet> atomToDtraceTypes;
+	for (const DtChunk& ch : chunks) {
+		probeSites.insert(probeSites.end(), ch.probes.begin(), ch.probes.end());
+		isEnabledSites.insert(isEnabledSites.end(), ch.isEnabled.begin(), ch.isEnabled.end());
+		for (const auto& ex : ch.extras)
+			atomToDtraceTypes[ex.first].insert(ex.second);
 	}
 
 	// if no probes, we're done

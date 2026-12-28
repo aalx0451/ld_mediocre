@@ -2395,7 +2395,7 @@ void Resolver::resolve()
 	this->linkTimeOptimize();
 	this->fillInInternalState();
 	this->tweakWeakness();
-    _symbolTable.checkDuplicateSymbols();
+	_symbolTable.checkDuplicateSymbols();
 	this->buildArchivesList();
 	this->checkChainedFixupsBounds();
 	this->writeDotOutput();

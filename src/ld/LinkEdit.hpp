@@ -1453,67 +1453,67 @@ void ExportInfoAtom<A>::encode() const
 		exportedAtoms.push_back(atom);
 	}
 
-    mach_o::ExportsTrie::Getter get = [&](size_t index) {
-		const ld::Atom* atom = exportedAtoms[index];
-        mach_o::ExportsTrie::Export exportedSymbol;
-		exportedSymbol.name = atom->name();
-		exportedSymbol.flags = (atom->contentType() == ld::Atom::typeTLV) ? EXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL : EXPORT_SYMBOL_FLAGS_KIND_REGULAR;
-		exportedSymbol.other = 0;
-		exportedSymbol.offset = atom->finalAddress() - imageBaseAddress;
-		if ( atom->definition() == ld::Atom::definitionProxy ) {
-			exportedSymbol.flags |= EXPORT_SYMBOL_FLAGS_REEXPORT;
-			if ( atom->combine() == ld::Atom::combineByName )
-				exportedSymbol.flags |= EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION;
-			exportedSymbol.other = this->_writer.compressedOrdinalForAtom(atom);
-			if ( atom->isAlias() ) {
-				// alias proxy means symbol was re-exported with a name change
-				const ld::Atom* aliasOf = NULL;
-				for (ld::Fixup::iterator fit = atom->fixupsBegin(); fit != atom->fixupsEnd(); ++fit) {
-					if ( fit->kind == ld::Fixup::kindNoneFollowOn ) {
-						assert(fit->binding == ld::Fixup::bindingDirectlyBound);
-						aliasOf = fit->u.target;
+	std::vector<mach_o::ExportsTrie::Export> exports(exportedAtoms.size());
+	std::atomic<uint32_t> dataPadding{0};
+	constexpr size_t kChunk = 512;
+	const size_t nChunks = (exportedAtoms.size() + kChunk - 1) / kChunk;
+	mediocre::parallelFor(nChunks, [&](size_t c) {
+		const size_t beg = c * kChunk;
+		const size_t end = std::min(exportedAtoms.size(), beg + kChunk);
+		uint32_t localPad = 0;
+		const bool checkShared = _options.sharedRegionEligible();
+		for (size_t index = beg; index < end; ++index) {
+			const ld::Atom* atom = exportedAtoms[index];
+			mach_o::ExportsTrie::Export exportedSymbol;
+			exportedSymbol.name = atom->name();
+			exportedSymbol.flags = (atom->contentType() == ld::Atom::typeTLV) ? EXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL : EXPORT_SYMBOL_FLAGS_KIND_REGULAR;
+			exportedSymbol.other = 0;
+			exportedSymbol.offset = atom->finalAddress() - imageBaseAddress;
+			if ( atom->definition() == ld::Atom::definitionProxy ) {
+				exportedSymbol.flags |= EXPORT_SYMBOL_FLAGS_REEXPORT;
+				if ( atom->combine() == ld::Atom::combineByName )
+					exportedSymbol.flags |= EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION;
+				exportedSymbol.other = this->_writer.compressedOrdinalForAtom(atom);
+				if ( atom->isAlias() ) {
+					const ld::Atom* aliasOf = NULL;
+					for (ld::Fixup::iterator fit = atom->fixupsBegin(); fit != atom->fixupsEnd(); ++fit) {
+						if ( fit->kind == ld::Fixup::kindNoneFollowOn ) {
+							assert(fit->binding == ld::Fixup::bindingDirectlyBound);
+							aliasOf = fit->u.target;
+						}
 					}
+					assert(aliasOf != NULL);
+					exportedSymbol.importName = aliasOf->name();
+				} else {
+					exportedSymbol.importName = "";
 				}
-				assert(aliasOf != NULL);
-				exportedSymbol.importName = aliasOf->name();
-			}
-			else {
-				// symbol name stays same as re-export
-				exportedSymbol.importName = "";
-			}
-			//fprintf(stderr, "re-export %s from lib %llu as %s\n", entry.importName, entry.other, entry.name);
-		}
-		else if ( atom->definition() == ld::Atom::definitionAbsolute ) {
-			exportedSymbol.flags   = _options.canUseAbsoluteSymbols() ? EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE : EXPORT_SYMBOL_FLAGS_KIND_REGULAR;
-			exportedSymbol.offset  = atom->finalAddress();
-		}
-		else {
-			if ( (atom->definition() == ld::Atom::definitionRegular) && (atom->combine() == ld::Atom::combineByName) )
-				exportedSymbol.flags |= EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION;
-			if ( atom->isThumb() )
-				exportedSymbol.offset |= 1;
-			if ( atom->contentType() == ld::Atom::typeResolver ) {
-				exportedSymbol.flags |= EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER;
-				// set normal lookup to return stub address
-				// and add resolver function in new location that newer dyld's can access
-				exportedSymbol.other = exportedSymbol.offset;
-				const ld::Atom* stub = stubForResolverFunction(atom);
-				exportedSymbol.offset = stub->finalAddress() - imageBaseAddress;
-				if ( stub->isThumb() )
+			} else if ( atom->definition() == ld::Atom::definitionAbsolute ) {
+				exportedSymbol.flags  = _options.canUseAbsoluteSymbols() ? EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE : EXPORT_SYMBOL_FLAGS_KIND_REGULAR;
+				exportedSymbol.offset = atom->finalAddress();
+			} else {
+				if ( (atom->definition() == ld::Atom::definitionRegular) && (atom->combine() == ld::Atom::combineByName) )
+					exportedSymbol.flags |= EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION;
+				if ( atom->isThumb() )
 					exportedSymbol.offset |= 1;
+				if ( atom->contentType() == ld::Atom::typeResolver ) {
+					exportedSymbol.flags |= EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER;
+					exportedSymbol.other = exportedSymbol.offset;
+					const ld::Atom* stub = stubForResolverFunction(atom);
+					exportedSymbol.offset = stub->finalAddress() - imageBaseAddress;
+					if ( stub->isThumb() )
+						exportedSymbol.offset |= 1;
+				}
 			}
+			if ( checkShared && (strncmp(atom->section().segmentName(), "__DATA", 6) == 0) )
+				localPad += 9;
+			exports[index] = exportedSymbol;
 		}
+		if ( localPad )
+			dataPadding.fetch_add(localPad, std::memory_order_relaxed);
+	});
+	padding = dataPadding.load(std::memory_order_relaxed);
 
-		if ( _options.sharedRegionEligible() && (strncmp(atom->section().segmentName(), "__DATA", 6) == 0) ) {
-			// Maximum address is 64bit which is 10 bytes as a uleb128. Minimum is 1 byte
-			// Pad the section out so we can deal with addresses getting larger when __DATA segment
-			// is moved before __TEXT in dyld shared cache
-			padding += 9;
-		}
-        return exportedSymbol;
-    };
-
-	mach_o::ExportsTrie trie(exportedAtoms.size(), get);
+	mach_o::ExportsTrie trie(exports);
 	if ( mach_o::Error err = std::move(trie.buildError()) )
 		throwf("error creating exports trie: %s\n", err.message());
 	size_t          trieSize  = 0;

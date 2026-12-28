@@ -33,6 +33,7 @@
 #include <map>
 
 #include "MachOFileAbstraction.hpp"
+#include "MediocreRuntime.hpp"
 #include "ld.hpp"
 #include "branch_island.h"
 
@@ -41,8 +42,8 @@ namespace passes {
 namespace branch_island {
 
 
-static std::map<const Atom*, uint64_t> sAtomToAddress;
-static std::map<const Atom*, unsigned> sAtomToSectionIndex;
+static mediocre::FlatMap<const Atom*, uint64_t> sAtomToAddress;
+static mediocre::FlatMap<const Atom*, unsigned> sAtomToSectionIndex;
 
 
 struct TargetAndOffset { const ld::Atom* atom; uint32_t offset; };
