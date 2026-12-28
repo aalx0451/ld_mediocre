@@ -99,6 +99,7 @@ typedef pthread_mutex_t os_lock_unfair_s;
 #include "parsers/macho_dylib_file.h"
 #include "parsers/lto_file.h"
 #include "parsers/opaque_section_file.h"
+#include "fast/FastLink.hpp"
 
 
 const ld::VersionSet ld::File::_platforms;
@@ -1507,8 +1508,30 @@ int main(int argc, const char* argv[])
 			mediocre::config().printStats = true;
 			continue;
 		}
+		if (strcmp(a, "--mediocre-fast") == 0) {
+			mediocre::config().forceFast = true;
+			mediocre::config().forceClassic = false;
+			continue;
+		}
+		if (strcmp(a, "--mediocre64") == 0) {
+			mediocre::config().forceClassic = true;
+			mediocre::config().forceFast = false;
+			continue;
+		}
 		if (strcmp(a, "--mediocre-no-mmap") == 0) {
 			mediocre::config().useMmapOutput = false;
+			continue;
+		}
+		if (strcmp(a, "--mediocre-lto-threads") == 0 && i + 1 < argc) {
+			long v = strtol(argv[++i], nullptr, 10);
+			if (v > 0 && v <= 256)
+				mediocre::config().ltoThreads = static_cast<unsigned>(v);
+			continue;
+		}
+		if (strncmp(a, "--mediocre-lto-threads=", 23) == 0) {
+			long v = strtol(a + 23, nullptr, 10);
+			if (v > 0 && v <= 256)
+				mediocre::config().ltoThreads = static_cast<unsigned>(v);
 			continue;
 		}
 		if (strcmp(a, "--mediocre-threads") == 0 && i + 1 < argc) {
@@ -1575,6 +1598,11 @@ int main(int argc, const char* argv[])
 #endif
 
 		const bool wantStats = options.printStatistics() || mediocre::config().printStats;
+
+		// Try the section-based (no-atom) engine unless --mediocre64 / LD_MEDIOCRE_NO_FAST=1.
+		if (!mediocre::config().forceClassic && fast::tryLink(options, argc, argv, wantStats)) {
+			return 0;
+		}
 
 		// update strings for error messages
 		showArch = options.printArchPrefix();

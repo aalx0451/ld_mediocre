@@ -36,10 +36,13 @@ namespace mediocre {
 
 struct Config {
     unsigned threads = 0;       // 0 = auto
+    unsigned ltoThreads = 0;    // 0 = default (libLTO decides)
     bool useMmapOutput = true;
     bool printStats = false;
     bool armv7First = true;
     bool verbose = false;
+    bool forceFast = false;
+    bool forceClassic = false;
 };
 
 inline Config& config() noexcept {
@@ -50,6 +53,11 @@ inline Config& config() noexcept {
             if (v > 0 && v <= 256)
                 c.threads = static_cast<unsigned>(v);
         }
+        if (const char* lt = std::getenv("LD_MEDIOCRE_LTO_THREADS")) {
+            long v = std::strtol(lt, nullptr, 10);
+            if (v > 0 && v <= 256)
+                c.ltoThreads = static_cast<unsigned>(v);
+        }
         if (const char* nm = std::getenv("LD_MEDIOCRE_NO_MMAP")) {
             if (nm[0] != '\0' && nm[0] != '0')
                 c.useMmapOutput = false;
@@ -57,6 +65,10 @@ inline Config& config() noexcept {
         if (const char* s = std::getenv("LD_MEDIOCRE_STATS")) {
             if (s[0] != '\0' && s[0] != '0')
                 c.printStats = true;
+        }
+        if (const char* nf = std::getenv("LD_MEDIOCRE_NO_FAST")) {
+            if (nf[0] != '\0' && nf[0] != '0')
+                c.forceClassic = true;
         }
         return c;
     }();

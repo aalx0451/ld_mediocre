@@ -46,7 +46,8 @@ INCLUDES := \
 	-Isrc/ld \
 	-Isrc/ld/parsers \
 	-Isrc/ld/passes \
-	-Isrc/mach_o
+	-Isrc/mach_o \
+	-Isrc/fast
 
 SAN_FLAGS := $(if $(SANITIZE),-fsanitize=$(SANITIZE) -fno-omit-frame-pointer -g,)
 COMMON_FLAGS := $(OPT) $(SAN_FLAGS) -fno-strict-aliasing -Wno-error -Wno-deprecated-declarations -Wno-format-security -Wno-format $(EXTRA_DEFS) $(INCLUDES)
@@ -55,7 +56,7 @@ CFLAGS   += $(COMMON_FLAGS)
 LDFLAGS  += -pthread $(SAN_FLAGS) $(LTO_LDFLAGS)
 
 C_SRCS := $(sort $(wildcard src/3rd/*.c) src/ld/debugline.c src/ld/libcodedirectory.c)
-CXX_SRCS := $(sort $(wildcard src/ld/*.cpp src/ld/code-sign-blobs/*.cpp src/ld/parsers/*.cpp src/ld/passes/*.cpp src/ld/passes/stubs/*.cpp src/mach_o/*.cpp))
+CXX_SRCS := $(sort $(wildcard src/ld/*.cpp src/ld/code-sign-blobs/*.cpp src/ld/parsers/*.cpp src/ld/passes/*.cpp src/ld/passes/stubs/*.cpp src/mach_o/*.cpp src/fast/*.cpp))
 OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(C_SRCS)) $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(CXX_SRCS))
 DEPS := $(OBJS:.o=.d)
 
@@ -91,6 +92,7 @@ test: $(TARGET)
 	@printf '%s\n' -v > $(TEST_DIR)/ver.rsp
 	@$(TARGET) @$(TEST_DIR)/ver.rsp 2>&1 | grep -q 'ld64-957.1'
 	@printf 'int ext_add(int a, int b) { return a + b; }\n' > $(TEST_DIR)/b.c
+	@printf '' > $(TEST_DIR)/empty.c
 	@printf 'extern int ext_add(int, int);\nint unused_fn(void) { return 42; }\nint start(void) { return ext_add(2, 3); }\n' > $(TEST_DIR)/a.c
 	@printf 'int dylib_fn(int x) { return x * 2; }\n' > $(TEST_DIR)/d.c
 	@printf '_dylib_fn\n' > $(TEST_DIR)/exports.txt
@@ -98,6 +100,7 @@ test: $(TARGET)
 	@printf '  TEST  compile fixtures\n'
 	@$(TEST_CC) -target armv7-apple-ios6 -ffreestanding -fno-stack-protector -O2 -c $(TEST_DIR)/a.c -o $(TEST_DIR)/a.o
 	@$(TEST_CC) -target armv7-apple-ios6 -ffreestanding -fno-stack-protector -O2 -c $(TEST_DIR)/b.c -o $(TEST_DIR)/b.o
+	@$(TEST_CC) -target armv7-apple-ios6 -ffreestanding -fno-stack-protector -O2 -c $(TEST_DIR)/empty.c -o $(TEST_DIR)/empty.o
 	@$(TEST_CC) -target armv7-apple-ios6 -ffreestanding -fno-stack-protector -O2 -c $(TEST_DIR)/d.c -o $(TEST_DIR)/d.o
 	@$(TEST_CC) -target armv7-apple-ios6 -ffreestanding -fno-stack-protector -O2 -c $(TEST_DIR)/undef.c -o $(TEST_DIR)/undef.o
 	@printf '  TEST  exe (default arch)\n'
@@ -110,9 +113,12 @@ test: $(TARGET)
 	@$(TARGET) -arch armv7 -r $(TEST_DIR)/a.o $(TEST_DIR)/b.o -o $(TEST_DIR)/merged.o
 	@test -s $(TEST_DIR)/merged.o
 	@printf '  TEST  archive (.a)\n'
-	@$(AR) rcs $(TEST_DIR)/libb.a $(TEST_DIR)/b.o
+	@$(AR) rcs $(TEST_DIR)/libb.a $(TEST_DIR)/b.o $(TEST_DIR)/empty.o
 	@$(TARGET) -arch armv7 -static -e _start $(TEST_DIR)/a.o $(TEST_DIR)/libb.a -o $(TEST_DIR)/exe_ar
 	@test -s $(TEST_DIR)/exe_ar
+	@printf '  TEST  empty archive member (-dead_strip)\n'
+	@$(TARGET) -arch armv7 -static -dead_strip -e _start $(TEST_DIR)/a.o $(TEST_DIR)/empty.o $(TEST_DIR)/libb.a -o $(TEST_DIR)/exe_empty
+	@test -s $(TEST_DIR)/exe_empty
 	@printf '  TEST  undefined symbol error\n'
 	@! $(TARGET) -arch armv7 -static -e _start $(TEST_DIR)/undef.o -o $(TEST_DIR)/exe_bad 2>/dev/null
 	@printf '  TEST  no-mmap output\n'
