@@ -5572,7 +5572,215 @@ uint64_t OutputFile::lookBackAddend(ld::Fixup::iterator fit)
 
 void OutputFile::buildLinkEditOpcodes(ld::Internal& state)
 {
+	if ( _options.outputKind() == Options::kObjectFile ) {
+		// Parallel reloc collection + encoding for -r mode.
+		const bool removeEH = _options.removeEHLabels();
+		const uint32_t arch = _options.architecture();
+		const bool isAddendOnlyArch =
+			(arch == CPU_TYPE_X86_64) ||
+			(arch == CPU_TYPE_ARM64) ||
+#if SUPPORT_ARCH_arm64_32
+			(arch == CPU_TYPE_ARM64_32) ||
+#endif
+			(arch == CPU_TYPE_RISCV32);
+		const bool isI386 = (arch == CPU_TYPE_I386);
+
+		struct RelocJob {
+			ld::Internal::FinalSection* sect;
+			size_t beg;
+			size_t end;
+			std::vector<RelocationsAtomAbstract::PendingReloc> entries;
+		};
+		constexpr size_t kChunk = 512;
+		std::vector<RelocJob> jobs;
+		jobs.reserve(state.sections.size() * 2);
+		for (ld::Internal::FinalSection* sect : state.sections) {
+			if ( sect->atoms.empty() || sect->isSectionHidden() )
+				continue;
+			const ld::Section::Type st = sect->type();
+			if ( (st == ld::Section::typeCFI) && removeEH )
+				continue;
+			if ( (st == ld::Section::typeNonLazyPointer) || (st == ld::Section::typeTentativeDefs) )
+				continue;
+			const size_t n = sect->atoms.size();
+			for (size_t off = 0; off < n; off += kChunk)
+				jobs.push_back({sect, off, std::min(n, off + kChunk), {}});
+		}
+
+		std::atomic<bool> sawWeakOverride{false};
+		mediocre::parallelFor(jobs.size(), [&](size_t ji) {
+			RelocJob& job = jobs[ji];
+			ld::Internal::FinalSection* sect = job.sect;
+			job.entries.reserve((job.end - job.beg) * 2);
+			for (size_t ai = job.beg; ai < job.end; ++ai) {
+				const ld::Atom* atom = sect->atoms[ai];
+				if ( (atom->scope() == ld::Atom::scopeGlobal) && atom->overridesDylibsWeakDef() ) {
+					sawWeakOverride.store(true, std::memory_order_relaxed);
+				}
+
+				ld::Fixup* fixupWithTarget = NULL;
+				ld::Fixup* fixupWithMinusTarget = NULL;
+				ld::Fixup* fixupWithStore = NULL;
+				ld::Fixup* fixupWithAddend = NULL;
+				const ld::Atom* target = NULL;
+				const ld::Atom* minusTarget = NULL;
+				uint64_t targetAddend = 0;
+				uint64_t minusTargetAddend = 0;
+#if SUPPORT_ARCH_arm64e
+				ld::Fixup* fixupWithAuthData = NULL;
+#endif
+				for (ld::Fixup::iterator fit = atom->fixupsBegin(), fend = atom->fixupsEnd(); fit != fend; ++fit) {
+					if ( fit->firstInCluster() ) {
+						fixupWithTarget = NULL;
+						fixupWithMinusTarget = NULL;
+						fixupWithStore = NULL;
+						fixupWithAddend = NULL;
+						target = NULL;
+						minusTarget = NULL;
+						targetAddend = 0;
+						minusTargetAddend = 0;
+#if SUPPORT_ARCH_arm64e
+						fixupWithAuthData = NULL;
+#endif
+					}
+					if ( this->setsTarget(*fit) ) {
+						switch ( fit->binding ) {
+							case ld::Fixup::bindingNone:
+							case ld::Fixup::bindingByNameUnbound:
+								break;
+							case ld::Fixup::bindingByContentBound:
+							case ld::Fixup::bindingDirectlyBound:
+								fixupWithTarget = fit;
+								target = fit->u.target;
+								break;
+							case ld::Fixup::bindingsIndirectlyBound:
+								fixupWithTarget = fit;
+								target = state.indirectBindingTable[fit->u.bindingIndex];
+								break;
+						}
+						assert(target != NULL);
+					}
+					switch ( fit->kind ) {
+						case ld::Fixup::kindAddAddend:
+							targetAddend = fit->u.addend;
+							fixupWithAddend = fit;
+							break;
+						case ld::Fixup::kindSubtractAddend:
+							minusTargetAddend = fit->u.addend;
+							fixupWithAddend = fit;
+							break;
+						case ld::Fixup::kindSubtractTargetAddress:
+							switch ( fit->binding ) {
+								case ld::Fixup::bindingNone:
+								case ld::Fixup::bindingByNameUnbound:
+									break;
+								case ld::Fixup::bindingByContentBound:
+								case ld::Fixup::bindingDirectlyBound:
+									fixupWithMinusTarget = fit;
+									minusTarget = fit->u.target;
+									break;
+								case ld::Fixup::bindingsIndirectlyBound:
+									fixupWithMinusTarget = fit;
+									minusTarget = state.indirectBindingTable[fit->u.bindingIndex];
+									break;
+							}
+							assert(minusTarget != NULL);
+							break;
+#if SUPPORT_ARCH_arm64e
+						case ld::Fixup::kindSetAuthData:
+							fixupWithAuthData = fit;
+							break;
+#endif
+						default:
+							break;
+					}
+					if ( fit->isStore() )
+						fixupWithStore = fit;
+					if ( fit->lastInCluster() && (fixupWithStore != NULL) && (target != NULL) ) {
+						if ( targetNeedsNoFixup(target) )
+							continue;
+						assert(fixupWithTarget != NULL);
+						bool targetUsesExternalReloc = this->useExternalSectionReloc(atom, target, fixupWithTarget);
+						bool minusTargetUsesExternalReloc = (minusTarget != NULL) && this->useExternalSectionReloc(atom, minusTarget, fixupWithMinusTarget);
+						if ( isAddendOnlyArch ) {
+							if ( targetUsesExternalReloc ) {
+								fixupWithTarget->contentAddendOnly = true;
+								fixupWithStore->contentAddendOnly = true;
+								if ( this->useSectionRelocAddend(fixupWithStore) && (fixupWithAddend != NULL) )
+									fixupWithAddend->contentIgnoresAddend = true;
+							}
+							if ( minusTargetUsesExternalReloc )
+								fixupWithMinusTarget->contentAddendOnly = true;
+						} else if ( targetUsesExternalReloc ) {
+							if ( isI386 && (fixupWithStore->kind == ld::Fixup::kindStoreX86PCRel32TLVLoad) ) {
+								fixupWithTarget->contentAddendOnly = true;
+								fixupWithStore->contentAddendOnly = true;
+							} else if ( isPcRelStore(fixupWithStore) ) {
+								fixupWithTarget->contentDetlaToAddendOnly = true;
+								fixupWithStore->contentDetlaToAddendOnly = true;
+							} else if ( minusTarget == NULL ) {
+								fixupWithTarget->contentAddendOnly = true;
+								fixupWithStore->contentAddendOnly = true;
+							}
+						}
+						RelocationsAtomAbstract::PendingReloc pr;
+						pr.kind = fixupWithStore->kind;
+						pr.toTargetUsesExternalReloc = targetUsesExternalReloc;
+						pr.fromTargetUsesExternalReloc = minusTargetUsesExternalReloc;
+						pr.inAtom = atom;
+						pr.offsetInAtom = fixupWithStore->offsetInAtom;
+						pr.toTarget = target;
+						pr.toAddend = targetAddend;
+						pr.fromTarget = minusTarget;
+						pr.fromAddend = minusTargetAddend;
+#if SUPPORT_ARCH_arm64e
+						if (fixupWithAuthData) {
+							pr.hasAuthData = true;
+							pr.authData = fixupWithAuthData->u.authData;
+						} else {
+							pr.hasAuthData = false;
+						}
+#endif
+						job.entries.push_back(pr);
+					}
+				}
+			}
+		});
+		if ( sawWeakOverride.load(std::memory_order_relaxed) ) {
+			this->overridesWeakExternalSymbols = true;
+			if ( _options.warnWeakExports() ) {
+				for (ld::Internal::FinalSection* sect : state.sections)
+					for (const ld::Atom* atom : sect->atoms)
+						if ( (atom->scope() == ld::Atom::scopeGlobal) && atom->overridesDylibsWeakDef() )
+							warning("overrides weak external symbol: %s", atom->name());
+			}
+		}
+
+		assert(_sectionsRelocationsAtom != NULL);
+		// Reserve exact per-section totals, then append in original section/atom order.
+		ld::Internal::FinalSection* curSect = NULL;
+		size_t curTotal = 0;
+		for (const RelocJob& job : jobs) {
+			if ( job.sect != curSect ) {
+				if ( curSect != NULL )
+					_sectionsRelocationsAtom->reserveSectionRelocEntries(curSect, curTotal);
+				curSect = job.sect;
+				curTotal = 0;
+			}
+			curTotal += job.entries.size();
+		}
+		if ( curSect != NULL )
+			_sectionsRelocationsAtom->reserveSectionRelocEntries(curSect, curTotal);
+		for (RelocJob& job : jobs) {
+			_sectionsRelocationsAtom->appendSectionRelocs(job.sect, job.entries);
+			std::vector<RelocationsAtomAbstract::PendingReloc>().swap(job.entries);
+		}
+		_sectionsRelocationsAtom->encode();
+		return;
+	}
+
 	for (ld::Internal::FinalSection* sect : state.sections) {
+		const bool inReadOnlySeg = ((_options.initialSegProtection(sect->segmentName()) & VM_PROT_WRITE) == 0);
 		for (const ld::Atom* atom : sect->atoms) {
 			// Record regular atoms that override a dylib's weak definitions 
 			if ( (atom->scope() == ld::Atom::scopeGlobal) && atom->overridesDylibsWeakDef() ) {
@@ -5697,7 +5905,7 @@ void OutputFile::buildLinkEditOpcodes(ld::Internal& state)
 									}
 								}
 #endif
-								this->addDyldInfo(state, sect, atom, fixupWithTarget, fixupWithMinusTarget, fixupWithStore,
+								this->addDyldInfo(state, sect, inReadOnlySeg, atom, fixupWithTarget, fixupWithMinusTarget, fixupWithStore,
 												  target, minusTarget, targetAddend, minusTargetAddend);
 							}
 							else if ( _options.makeThreadedStartsSection() ) {
@@ -6092,7 +6300,7 @@ void OutputFile::noteTextReloc(const ld::Atom* atom, const ld::Atom* target)
 	}
 }
 
-void OutputFile::addDyldInfo(ld::Internal& state,  ld::Internal::FinalSection* sect, const ld::Atom* atom,  
+void OutputFile::addDyldInfo(ld::Internal& state,  ld::Internal::FinalSection* sect, bool inReadOnlySeg, const ld::Atom* atom,  
 								ld::Fixup* fixupWithTarget, ld::Fixup* fixupWithMinusTarget, ld::Fixup* fixupWithStore,
 								const ld::Atom* target, const ld::Atom* minusTarget, 
 								uint64_t targetAddend, uint64_t minusTargetAddend)
@@ -6173,7 +6381,6 @@ void OutputFile::addDyldInfo(ld::Internal& state,  ld::Internal::FinalSection* s
 		return; 
 
 	const uint64_t pointerSize = (_options.architecture() & CPU_ARCH_ABI64) ? 8 : 4;
-	bool inReadOnlySeg = ((_options.initialSegProtection(sect->segmentName()) & VM_PROT_WRITE) == 0);
 	bool needsRebase = false;
 	bool needsBinding = false;
 	bool needsLazyBinding = false;
@@ -6181,7 +6388,9 @@ void OutputFile::addDyldInfo(ld::Internal& state,  ld::Internal::FinalSection* s
 
 	uint8_t	rebaseType = REBASE_TYPE_POINTER;
 	uint8_t type = BIND_TYPE_POINTER;
-	const ld::dylib::File* dylib = dynamic_cast<const ld::dylib::File*>(target->file());
+	const ld::dylib::File* dylib = (target->definition() == ld::Atom::definitionProxy)
+		? dynamic_cast<const ld::dylib::File*>(target->file())
+		: NULL;
     bool weak_import = (fixupWithTarget->weakImport || ((dylib != NULL) && dylib->forcedWeakLinked()));
 	uint64_t address =  atom->finalAddress() + fixupWithTarget->offsetInAtom;
 	uint64_t addend = targetAddend - minusTargetAddend;
@@ -8125,11 +8334,12 @@ void OutputFile::buildLINKEDITContent(ld::Internal& state)
 	if ( _exportInfoAtom != nullptr )
 		_exportInfoAtom->encode();
 
-	// Phase 3: build independent LINKEDIT payloads in parallel.
+	// In -r mode, run buildLinkEditOpcodes on the main thread so it can use all workers.
 	const bool hasRelocsOrOpcodes = _hasDyldInfo || _hasSectionRelocations || _hasLocalRelocations || _hasExternalRelocations || _hasThreadedPageStarts;
 	const bool hasSplitSeg = _options.sharedRegionEligible() || _options.emitSharedRegionMarker();
 	// addClassicRelocs mutates fixup->contentAddendOnly while makeSplitSegInfo reads it.
-	const bool runOpcodesBeforeSplitSeg = hasRelocsOrOpcodes && !_hasDyldInfo && !_hasChainedFixups && hasSplitSeg;
+	const bool runOpcodesBeforeSplitSeg = (hasRelocsOrOpcodes && (_options.outputKind() == Options::kObjectFile))
+		|| (hasRelocsOrOpcodes && !_hasDyldInfo && !_hasChainedFixups && hasSplitSeg);
 	if ( runOpcodesBeforeSplitSeg )
 		this->buildLinkEditOpcodes(state);
 

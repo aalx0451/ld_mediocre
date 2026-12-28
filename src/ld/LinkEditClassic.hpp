@@ -785,6 +785,22 @@ public:
 	virtual void							addExternalPointerReloc(uint64_t addr, const ld::Atom*) = 0;
 	virtual void							addExternalCallSiteReloc(uint64_t addr, const ld::Atom*) = 0;
 	virtual uint64_t						relocBaseAddress(ld::Internal& state) = 0;
+	struct PendingReloc {
+		ld::Fixup::Kind				kind;
+		bool						toTargetUsesExternalReloc;
+		bool						fromTargetUsesExternalReloc;
+		const ld::Atom* 			inAtom;
+		uint32_t					offsetInAtom;
+		const ld::Atom* 			toTarget; 
+		uint64_t					toAddend; 
+		const ld::Atom* 			fromTarget; 
+		uint64_t					fromAddend;
+#if SUPPORT_ARCH_arm64e
+		bool 						hasAuthData;
+		ld::Fixup::AuthData			authData;
+#endif
+	};
+
 	virtual	void							addSectionReloc(ld::Internal::FinalSection*	sect, ld::Fixup::Kind, 
 															const ld::Atom* inAtom, uint32_t offsetInAtom, 
 															bool toTargetUsesExternalReloc ,bool fromTargetExternalReloc,
@@ -793,6 +809,8 @@ public:
 #endif
 															const ld::Atom* toTarget, uint64_t toAddend, 
 															const ld::Atom* fromTarget, uint64_t fromAddend) = 0;
+	virtual void							reserveSectionRelocEntries(ld::Internal::FinalSection* sect, size_t count) {}
+	virtual void							appendSectionRelocs(ld::Internal::FinalSection* sect, const std::vector<PendingReloc>& batch) {}
 
 	uint32_t								pointerSize() const {
 		return _pointerSize;
@@ -1125,28 +1143,15 @@ public:
 #endif
 															const ld::Atom* toTarget, uint64_t toAddend, 
 															const ld::Atom* fromTarget, uint64_t fromAddend);
+	virtual void								reserveSectionRelocEntries(ld::Internal::FinalSection* sect, size_t count);
+	virtual void								appendSectionRelocs(ld::Internal::FinalSection* sect, const std::vector<typename RelocationsAtomAbstract::PendingReloc>& batch);
 		
 private:
 	typedef typename A::P						P;
 	typedef typename A::P::E					E;
 	typedef typename A::P::uint_t				pint_t;
 	
-
-	struct Entry {
-		ld::Fixup::Kind				kind;
-		bool						toTargetUsesExternalReloc;
-		bool						fromTargetUsesExternalReloc;
-		const ld::Atom* 			inAtom;
-		uint32_t					offsetInAtom;
-		const ld::Atom* 			toTarget; 
-		uint64_t					toAddend; 
-		const ld::Atom* 			fromTarget; 
-		uint64_t					fromAddend;
-#if SUPPORT_ARCH_arm64e
-		bool 						hasAuthData;
-		ld::Fixup::AuthData			authData;
-#endif
-	};
+	using Entry = typename RelocationsAtomAbstract::PendingReloc;
 	uint32_t									sectSymNum(bool external, const ld::Atom* target);
 	void										encodeSectionReloc(ld::Internal::FinalSection* sect, 
 																const Entry& entry, std::vector<macho_relocation_info<P> >& relocs);
@@ -1158,6 +1163,10 @@ private:
 	};
 	
 	std::vector<SectionAndEntries>				_entriesBySection;
+	ld::Internal::FinalSection*					_lastSection = NULL;
+	SectionAndEntries*							_lastSectionAndEntries = NULL;
+
+	SectionAndEntries&							findOrCreateSection(ld::Internal::FinalSection* sect);
 
 	static ld::Section							_s_section;
 };
@@ -2396,6 +2405,45 @@ void SectionRelocationsAtom<riscv32>::encodeSectionReloc(ld::Internal::FinalSect
 #endif
 
 template <typename A>
+typename SectionRelocationsAtom<A>::SectionAndEntries& SectionRelocationsAtom<A>::findOrCreateSection(ld::Internal::FinalSection* sect)
+{
+	if ( sect != _lastSection ) {
+		for (auto& se : _entriesBySection) {
+			if ( sect == se.sect ) {
+				_lastSection = sect;
+				_lastSectionAndEntries = &se;
+				break;
+			}
+		}
+		if ( sect != _lastSection ) {
+			SectionAndEntries tmp;
+			tmp.sect = sect;
+			_entriesBySection.push_back(std::move(tmp));
+			_lastSection = sect;
+			_lastSectionAndEntries = &_entriesBySection.back();
+		}
+	}
+	return *_lastSectionAndEntries;
+}
+
+template <typename A>
+void SectionRelocationsAtom<A>::reserveSectionRelocEntries(ld::Internal::FinalSection* sect, size_t count)
+{
+	if ( count == 0 )
+		return;
+	findOrCreateSection(sect).entries.reserve(count);
+}
+
+template <typename A>
+void SectionRelocationsAtom<A>::appendSectionRelocs(ld::Internal::FinalSection* sect, const std::vector<typename RelocationsAtomAbstract::PendingReloc>& batch)
+{
+	if ( batch.empty() )
+		return;
+	auto& dst = findOrCreateSection(sect).entries;
+	dst.insert(dst.end(), batch.begin(), batch.end());
+}
+
+template <typename A>
 void SectionRelocationsAtom<A>::addSectionReloc(ld::Internal::FinalSection*	sect, ld::Fixup::Kind kind, 
 												const ld::Atom* inAtom, uint32_t offsetInAtom,  
 												bool toTargetUsesExternalReloc ,bool fromTargetExternalReloc,
@@ -2423,49 +2471,63 @@ void SectionRelocationsAtom<A>::addSectionReloc(ld::Internal::FinalSection*	sect
 		entry.hasAuthData = false;
 	}
 #endif
-	
-	static ld::Internal::FinalSection* lastSection = NULL;
-	static SectionAndEntries* lastSectionAndEntries = NULL;
-		
-	if ( sect != lastSection ) {
-		for(typename std::vector<SectionAndEntries>::iterator it=_entriesBySection.begin(); it != _entriesBySection.end(); ++it) {
-			if ( sect == it->sect ) {
-				lastSection = sect;
-				lastSectionAndEntries = &*it;
-				break;
-			}
-		}
-		if ( sect != lastSection ) {
-			SectionAndEntries tmp;
-			tmp.sect = sect;
-			_entriesBySection.push_back(tmp);
-			lastSection = sect;
-			lastSectionAndEntries = &_entriesBySection.back();
-		}
-	}
-	lastSectionAndEntries->entries.push_back(entry);
+	findOrCreateSection(sect).entries.push_back(entry);
 }
 
 template <typename A>
 void SectionRelocationsAtom<A>::encode()
 {
-	// convert each Entry record to one or two reloc records
-	for(typename std::vector<SectionAndEntries>::iterator it=_entriesBySection.begin(); it != _entriesBySection.end(); ++it) {
-		SectionAndEntries& se = *it;
-		for(typename std::vector<Entry>::iterator eit=se.entries.begin(); eit != se.entries.end(); ++eit) {
-			encodeSectionReloc(se.sect, *eit, se.relocs);
-		}
-	}
-	
-	// update sections with start and count or relocs
-	uint32_t index = 0;
-	for(typename std::vector<SectionAndEntries>::iterator it=_entriesBySection.begin(); it != _entriesBySection.end(); ++it) {
-		SectionAndEntries& se = *it;
-		se.sect->relocStart = index;
-		se.sect->relocCount = se.relocs.size();
-		index += se.sect->relocCount;
+	struct EncodeChunk {
+		size_t secIdx;
+		size_t beg;
+		size_t end;
+		std::vector<macho_relocation_info<P>> relocs;
+	};
+	constexpr size_t kChunk = 4096;
+	std::vector<EncodeChunk> chunks;
+	for (size_t si = 0; si < _entriesBySection.size(); ++si) {
+		const size_t n = _entriesBySection[si].entries.size();
+		for (size_t off = 0; off < n; off += kChunk)
+			chunks.push_back({si, off, std::min(n, off + kChunk), {}});
 	}
 
+	std::mutex errMu;
+	const char* firstErr = nullptr;
+	mediocre::parallelFor(chunks.size(), [&](size_t ci) {
+		EncodeChunk& ch = chunks[ci];
+		SectionAndEntries& se = _entriesBySection[ch.secIdx];
+		ch.relocs.reserve(ch.end - ch.beg);
+		try {
+			for (size_t i = ch.beg; i < ch.end; ++i)
+				encodeSectionReloc(se.sect, se.entries[i], ch.relocs);
+		} catch (const char* msg) {
+			std::lock_guard<std::mutex> lock(errMu);
+			if (!firstErr)
+				firstErr = msg;
+		}
+	});
+	if (firstErr)
+		throw firstErr;
+
+	std::vector<size_t> totals(_entriesBySection.size(), 0);
+	for (const EncodeChunk& ch : chunks)
+		totals[ch.secIdx] += ch.relocs.size();
+	for (size_t si = 0; si < _entriesBySection.size(); ++si) {
+		_entriesBySection[si].relocs.reserve(totals[si]);
+		std::vector<Entry>().swap(_entriesBySection[si].entries);
+	}
+	for (EncodeChunk& ch : chunks) {
+		auto& dst = _entriesBySection[ch.secIdx].relocs;
+		dst.insert(dst.end(), ch.relocs.begin(), ch.relocs.end());
+		std::vector<macho_relocation_info<P>>().swap(ch.relocs);
+	}
+
+	uint32_t index = 0;
+	for (auto& se : _entriesBySection) {
+		se.sect->relocStart = index;
+		se.sect->relocCount = static_cast<uint32_t>(se.relocs.size());
+		index += se.sect->relocCount;
+	}
 }
 
 

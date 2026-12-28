@@ -13,7 +13,7 @@
 namespace ld {
 namespace tool {
 
-SymbolTable::SymbolTable(const Options& opts, std::vector<const ld::Atom*>& ibt, size_t inputFileCount)
+SymbolTable::SymbolTable(const Options& opts, std::vector<const ld::Atom*>& ibt, size_t inputFileCount, size_t totalObjectBytes)
 	: _options(opts),
 	  _literal4Table(0, ContentHash{this}, ContentEq{}),
 	  _literal8Table(0, ContentHash{this}, ContentEq{}),
@@ -28,7 +28,9 @@ SymbolTable::SymbolTable(const Options& opts, std::vector<const ld::Atom*>& ibt,
 	  _indirectBindingTable(ibt),
 	  _hasTentativeDefinitions(false)
 {
-	const size_t bucketGuess = std::clamp<size_t>(inputFileCount * 64, 256, 1u << 20);
+	const size_t byCount = inputFileCount * 64;
+	const size_t byBytes = totalObjectBytes / 96;
+	const size_t bucketGuess = std::clamp<size_t>(std::max(byCount, byBytes), 256, 1u << 20);
 	ibt.reserve(bucketGuess);
 	_byNameTable.reserve(bucketGuess);
 	_slotNames.reserve(bucketGuess);

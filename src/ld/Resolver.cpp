@@ -303,7 +303,9 @@ void Resolver::initializeState()
 void Resolver::buildAtomList()
 {
 	// each input files contributes initial atoms
-	_atoms.reserve(1024);
+	const size_t objBytes = _inputFiles._totalObjectSize > 0 ? static_cast<size_t>(_inputFiles._totalObjectSize) : 0;
+	const size_t guess = std::clamp<size_t>(std::max(_inputFiles.count() * 64, objBytes / 96), 1024, 1u << 20);
+	_atoms.reserve(guess);
 	_inputFiles.forEachInitialAtom(*this, _internal);
     
 	_completedInitialObjectFiles = true;
@@ -777,8 +779,9 @@ void Resolver::doAtom(const ld::Atom& atom)
 	}
 
 	// work around for kernel that uses 'l' labels in assembly code
-	if ( (atom.symbolTableInclusion() == ld::Atom::symbolTableNotInFinalLinkedImages) 
-			&& (atom.name()[0] == 'l') && (_options.outputKind() == Options::kStaticExecutable) 
+	if ( (_options.outputKind() == Options::kStaticExecutable)
+			&& (atom.symbolTableInclusion() == ld::Atom::symbolTableNotInFinalLinkedImages)
+			&& (atom.name()[0] == 'l')
 			&& (strncmp(atom.name(), "ltmp", 4) != 0) )
 		(const_cast<ld::Atom*>(&atom))->setSymbolTableInclusion(ld::Atom::symbolTableIn);
 

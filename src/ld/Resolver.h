@@ -60,7 +60,8 @@ class Resolver : public ld::File::AtomHandler
 public:
 							Resolver(const Options& opts, InputFiles& inputs, ld::Internal& state) 
 								: _options(opts), _inputFiles(inputs), _internal(state), 
-								  _symbolTable(opts, state.indirectBindingTable, inputs.count()),
+								  _symbolTable(opts, state.indirectBindingTable, inputs.count(),
+								               inputs._totalObjectSize > 0 ? static_cast<size_t>(inputs._totalObjectSize) : 0),
 								  _haveLLVMObjs(false),
 								  _completedInitialObjectFiles(false),
 								  _ltoCodeGenFinished(false),

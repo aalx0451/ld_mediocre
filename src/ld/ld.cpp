@@ -744,8 +744,14 @@ ld::Internal::FinalSection* InternalState::addAtom(const ld::Atom& atom)
 	const char* curSectName = atom.section().sectionName();
 	const char* curSegName = atom.section().segmentName();
 	ld::Section::Type sectType = atom.section().type();
-	const ld::File* f = atom.originalFile();
-	const char* path = (f != NULL) ? f->path() : NULL;
+	const char* path = NULL;
+	auto getPath = [&]() -> const char* {
+		if ( path == NULL ) {
+			const ld::File* f = atom.originalFile();
+			path = (f != NULL) ? f->path() : NULL;
+		}
+		return path;
+	};
 	if ( atom.section().type() == ld::Section::typeTentativeDefs ) {
 		// tentative definitions don't have a real section name yet
 		sectType = ld::Section::typeZeroFill;
@@ -760,14 +766,14 @@ ld::Internal::FinalSection* InternalState::addAtom(const ld::Atom& atom)
 	if ( (atom.symbolTableInclusion() == ld::Atom::symbolTableIn) || ((atom.symbolTableInclusion() == ld::Atom::symbolTableNotInFinalLinkedImages) && (_options.outputKind() == Options::kPreload)) ) {
 		const char* dstSeg;
 		bool wildCardMatch;
-		if ( inMoveRWChain(atom, path, false, dstSeg, wildCardMatch) ) {
+		if ( _options.hasDataSymbolMoves() && inMoveRWChain(atom, getPath(), false, dstSeg, wildCardMatch) ) {
 			if ( (sectType != ld::Section::typeZeroFill) 
 			  && (sectType != ld::Section::typeUnclassified) 
 			  && (sectType != ld::Section::typeTentativeDefs)
 			  && (sectType != ld::Section::typeTLVDefs)
 			  && (sectType != ld::Section::typeDyldInfo) ) {
 				if ( !wildCardMatch )
-					warning("cannot move symbol '%s' from file %s to segment '%s' because symbol is not data (is %d)", atom.name(), path, dstSeg, sectType);
+					warning("cannot move symbol '%s' from file %s to segment '%s' because symbol is not data (is %d)", atom.name(), getPath(), dstSeg, sectType);
 			}
 			else {
 				curSegName = dstSeg;
@@ -778,28 +784,30 @@ ld::Internal::FinalSection* InternalState::addAtom(const ld::Atom& atom)
 		}
 		else {
 			const char* symName = atom.name();
-			if ( strncmp(symName, "__OBJC_$_INSTANCE_METHODS_", 26) == 0 ) {
-				if ( _options.moveAXMethodList(&symName[26]) ) {
-					curSectName  = "__objc_const_ax";
-					fs = this->getFinalSection(curSegName, curSectName, sectType);
-					if ( _options.traceSymbolLayout() )
-						printf("symbol '%s', .axsymbol mapped it to %s/%s\n", atom.name(), curSegName, curSectName);
+			if ( symName[0] == '_' ) {
+				if ( strncmp(symName, "__OBJC_$_INSTANCE_METHODS_", 26) == 0 ) {
+					if ( _options.moveAXMethodList(&symName[26]) ) {
+						curSectName  = "__objc_const_ax";
+						fs = this->getFinalSection(curSegName, curSectName, sectType);
+						if ( _options.traceSymbolLayout() )
+							printf("symbol '%s', .axsymbol mapped it to %s/%s\n", atom.name(), curSegName, curSectName);
+					}
 				}
-			}
-			else if ( strncmp(symName, "__OBJC_$_CLASS_METHODS_", 23) == 0 ) {
-				if ( _options.moveAXMethodList(&symName[23]) ) {
-					curSectName  = "__objc_const_ax";
-					fs = this->getFinalSection(curSegName, curSectName, sectType);
-					if ( _options.traceSymbolLayout() )
-						printf("symbol '%s', .axsymbol mapped it to %s/%s\n", atom.name(), curSegName, curSectName);
+				else if ( strncmp(symName, "__OBJC_$_CLASS_METHODS_", 23) == 0 ) {
+					if ( _options.moveAXMethodList(&symName[23]) ) {
+						curSectName  = "__objc_const_ax";
+						fs = this->getFinalSection(curSegName, curSectName, sectType);
+						if ( _options.traceSymbolLayout() )
+							printf("symbol '%s', .axsymbol mapped it to %s/%s\n", atom.name(), curSegName, curSectName);
+					}
 				}
 			}
 		}
-		if ( (fs == NULL) && inMoveROChain(atom, path, dstSeg, wildCardMatch) ) {
+		if ( (fs == NULL) && inMoveROChain(atom, getPath(), dstSeg, wildCardMatch) ) {
 			if ( (sectType != ld::Section::typeCode)
 			  && (sectType != ld::Section::typeUnclassified) ) {
 				if ( !wildCardMatch )
-					warning("cannot move symbol '%s' from file %s to segment '%s' because symbol is not code (is %d)", atom.name(), path, dstSeg, sectType);
+					warning("cannot move symbol '%s' from file %s to segment '%s' because symbol is not code (is %d)", atom.name(), getPath(), dstSeg, sectType);
 			}
 			else {
 				curSegName = dstSeg;

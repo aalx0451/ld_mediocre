@@ -14,14 +14,18 @@
 
 namespace mach_o {
 
-static inline uint32_t uleb128_size(uint64_t value)
+static inline uint32_t uleb128_size(uint64_t value) noexcept
 {
-	uint32_t result = 1;
-	while (value >= 0x80) {
-		value >>= 7;
-		++result;
-	}
-	return result;
+	if (value < (1ULL << 7))  return 1;
+	if (value < (1ULL << 14)) return 2;
+	if (value < (1ULL << 21)) return 3;
+	if (value < (1ULL << 28)) return 4;
+	if (value < (1ULL << 35)) return 5;
+	if (value < (1ULL << 42)) return 6;
+	if (value < (1ULL << 49)) return 7;
+	if (value < (1ULL << 56)) return 8;
+	if (value < (1ULL << 63)) return 9;
+	return 10;
 }
 
 static inline uint8_t* write_uleb128(uint8_t* out, uint64_t value)
@@ -322,16 +326,28 @@ GenericTrie::WriterEntry ExportsTrie::exportToEntry(const Export& exportInfo, st
 			std::string_view importName = exportInfo.importName;
 			if (importName == exportInfo.name)
 				importName = "";
-			append_uleb128(exportInfo.flags, temp);
-			append_uleb128(exportInfo.other, temp);
-			append_string(importName, temp);
+			const size_t need = 20 + importName.size() + 1;
+			temp.resize(tempStartLen + need);
+			uint8_t* p = temp.data() + tempStartLen;
+			p = write_uleb128(p, exportInfo.flags);
+			p = write_uleb128(p, exportInfo.other);
+			if (!importName.empty()) {
+				memcpy(p, importName.data(), importName.size());
+				p += importName.size();
+			}
+			*p++ = '\0';
+			temp.resize(static_cast<size_t>(p - temp.data()));
 		} else if (exportInfo.flags & EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER) {
-			append_uleb128(exportInfo.flags, temp);
-			append_uleb128(exportInfo.offset, temp);
-			append_uleb128(exportInfo.other, temp);
+			uint8_t buf[30];
+			uint8_t* p = write_uleb128(buf, exportInfo.flags);
+			p = write_uleb128(p, exportInfo.offset);
+			p = write_uleb128(p, exportInfo.other);
+			temp.insert(temp.end(), buf, p);
 		} else {
-			append_uleb128(exportInfo.flags, temp);
-			append_uleb128(exportInfo.offset, temp);
+			uint8_t buf[20];
+			uint8_t* p = write_uleb128(buf, exportInfo.flags);
+			p = write_uleb128(p, exportInfo.offset);
+			temp.insert(temp.end(), buf, p);
 		}
 	}
 	WriterEntry entry;

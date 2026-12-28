@@ -200,7 +200,7 @@ private:
 #endif
 												const ld::Atom* target, const ld::Atom* minusTarget, 
 												uint64_t targetAddend, uint64_t minusTargetAddend);
-	void						addDyldInfo(ld::Internal& state, ld::Internal::FinalSection* sect,  
+	void						addDyldInfo(ld::Internal& state, ld::Internal::FinalSection* sect, bool inReadOnlySeg,
 												const ld::Atom* atom, ld::Fixup* fixupWithTarget,
 												ld::Fixup* fixupWithMinusTarget, ld::Fixup* fixupWithStore,
 												const ld::Atom* target, const ld::Atom* minusTarget, 

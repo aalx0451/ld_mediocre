@@ -100,9 +100,8 @@ public:
 	}
 
 	void append_string(const char* str) {
-		for (const char* s = str; *s != '\0'; ++s)
-			_data.push_back(*s);
-		_data.push_back('\0');
+		const size_t len = strlen(str);
+		_data.insert(_data.end(), reinterpret_cast<const uint8_t*>(str), reinterpret_cast<const uint8_t*>(str) + len + 1);
 	}
 	
 	void append_byte(uint8_t byte) {
@@ -116,8 +115,7 @@ public:
 	// adds 'len' bytes to buffer and returns pointer to start of block
 	uint8_t* alloc(size_t len) {
 		size_t start = _data.size();
-		for (size_t i=0; i < len; ++i)
-			_data.push_back(0);
+		_data.resize(start + len, 0);
 		return &_data[start];
 	}
 
@@ -1439,19 +1437,34 @@ void ExportInfoAtom<A>::encode() const
 	unsigned int				padding          = 0;
 
 
-	std::vector<const ld::Atom*> exportedAtoms;
-	exportedAtoms.reserve(this->_writer._exportedAtoms.size());
-	for (const ld::Atom* atom : this->_writer._exportedAtoms) {
+	std::vector<const ld::Atom*> filteredExports;
+	const std::vector<const ld::Atom*>* exportedList = &this->_writer._exportedAtoms;
+	bool filtering = false;
+	for (size_t i = 0; i < this->_writer._exportedAtoms.size(); ++i) {
+		const ld::Atom* atom = this->_writer._exportedAtoms[i];
+		bool skip = false;
 		if ( atom->definition() == ld::Atom::definitionProxy ) {
 			if (const ld::dylib::File* dylib = dynamic_cast<const ld::dylib::File*>(atom->file()) ) {
 				if ( dylib->_reExported ) {
 					warning("not adding explicit re-export for symbol '%s' because it is already re-exported from dylib '%s'", atom->name(), dylib->installPath());
-					continue;
+					skip = true;
 				}
 			}
 		}
-		exportedAtoms.push_back(atom);
+		if ( skip ) {
+			if ( !filtering ) {
+				filteredExports.reserve(this->_writer._exportedAtoms.size() - 1);
+				filteredExports.insert(filteredExports.end(),
+				                       this->_writer._exportedAtoms.begin(),
+				                       this->_writer._exportedAtoms.begin() + static_cast<ptrdiff_t>(i));
+				exportedList = &filteredExports;
+				filtering = true;
+			}
+		} else if ( filtering ) {
+			filteredExports.push_back(atom);
+		}
 	}
+	const std::vector<const ld::Atom*>& exportedAtoms = *exportedList;
 
 	std::vector<mach_o::ExportsTrie::Export> exports(exportedAtoms.size());
 	std::atomic<uint32_t> dataPadding{0};

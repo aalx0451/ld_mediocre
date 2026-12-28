@@ -86,7 +86,7 @@ public:
 		std::vector<const ld::Atom*>& _slotTable;
 	};
 
-	SymbolTable(const Options& opts, std::vector<const ld::Atom*>& ibt, size_t inputFileCount);
+	SymbolTable(const Options& opts, std::vector<const ld::Atom*>& ibt, size_t inputFileCount, size_t totalObjectBytes = 0);
 
 	bool add(const ld::Atom& atom, Options::Treatment duplicates);
 	IndirectBindingSlot findSlotForName(const std::string_view& name);

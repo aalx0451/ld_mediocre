@@ -133,19 +133,19 @@ inline uint64_t mix64(uint64_t x) noexcept {
 
 inline uint64_t hashBytes(const void* data, size_t len) noexcept {
     const uint8_t* p = static_cast<const uint8_t*>(data);
-    uint64_t h = 0xcbf29ce484222325ULL ^ len;
+    uint64_t h = 0xcbf29ce484222325ULL ^ (len * 0x9e3779b97f4a7c15ULL);
     while (len >= 8) {
         uint64_t w;
         std::memcpy(&w, p, 8);
-        h ^= mix64(w);
-        h *= 0x100000001b3ULL;
+        h = (h ^ w) * 0x9e3779b97f4a7c15ULL;
+        h ^= h >> 32;
         p += 8;
         len -= 8;
     }
-    while (len > 0) {
-        h ^= static_cast<uint64_t>(*p++);
-        h *= 0x100000001b3ULL;
-        --len;
+    if (len > 0) {
+        uint64_t tail = 0;
+        std::memcpy(&tail, p, len);
+        h = (h ^ tail) * 0x9e3779b97f4a7c15ULL;
     }
     return mix64(h);
 }
