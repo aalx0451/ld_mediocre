@@ -1056,14 +1056,23 @@ uint8_t* HeaderAndLoadCommandsAtom<A>::copySegmentLoadCommands(uint8_t* p, uint8
 				break;
 			}
 		}
-		uint64_t vmsize = si.sections.back()->address + si.sections.back()->size - si.sections.front()->address;
-		vmsize = ((vmsize+_options.segmentAlignment()-1) & (-_options.segmentAlignment()));
+		const uint64_t segAlign = _options.segmentAlignment();
+		const uint64_t segStart = si.sections.front()->address;
+		const uint64_t segEnd = si.sections.back()->address + si.sections.back()->size;
+		uint64_t vmsize = segEnd - segStart;
+		if ( vmsize != 0 )
+			vmsize = ((segEnd + segAlign - 1) & (-segAlign)) - segStart;
 		uint64_t filesize = 0;
 		if ( lastNonZeroFillSection != NULL ) {
-			filesize = lastNonZeroFillSection->address + lastNonZeroFillSection->size - si.sections.front()->address;
+			uint64_t fileEnd = lastNonZeroFillSection->address + lastNonZeroFillSection->size;
+			filesize = fileEnd - segStart;
 			// round up all segments to page aligned, except __LINKEDIT
-			if ( (si.sections[0]->type() != ld::Section::typeLinkEdit) && (si.sections[0]->type() != ld::Section::typeImportProxies) )
-				filesize = (filesize + _options.segmentAlignment()-1) & (-_options.segmentAlignment());
+			if ( (si.sections[0]->type() != ld::Section::typeLinkEdit) && (si.sections[0]->type() != ld::Section::typeImportProxies) ) {
+				if ( filesize != 0 )
+					filesize = ((fileEnd + segAlign - 1) & (-segAlign)) - segStart;
+				if ( filesize > vmsize )
+					filesize = vmsize;
+			}
 		}
 		if ( si.sections.front()->type() == ld::Section::typePageZero )
 			filesize = 0;

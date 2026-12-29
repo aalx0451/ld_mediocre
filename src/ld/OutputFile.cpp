@@ -6044,7 +6044,8 @@ void OutputFile::buildChainedFixupInfo(ld::Internal& state)
 	for (ld::Internal::FinalSection* sect : state.sections) {
 		if ( strcmp(sect->segmentName(), curSegName) != 0 ) {
 			if ( firstSegSect != nullptr ) {
-				uint64_t segSize = pageAlign(lastSect->address + lastSect->size - firstSegSect->address);
+				uint64_t segEnd = lastSect->address + lastSect->size;
+				uint64_t segSize = (segEnd > firstSegSect->address) ? (pageAlign(segEnd) - firstSegSect->address) : 0;
 				_chainedFixupSegments.back().endAddr = _chainedFixupSegments.back().startAddr + segSize;
 			}
 			curSegName = sect->segmentName();
