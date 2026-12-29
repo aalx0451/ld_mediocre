@@ -69,6 +69,8 @@
 #include "llvm-c/lto.h"
 
 
+static void *getHandle();
+
 namespace lto {
 
 //
@@ -132,6 +134,7 @@ public:
 	bool												isThinLTO() const			{ return _isThinLTO; }
 	void												setIsThinLTO(bool ThinLTO) 	{ _isThinLTO = ThinLTO; }
 	// fixme rdar://24734472 objCConstraint() and objcHasCategoryClassProperties()
+	uint32_t									contentLength() const				{ return _contentLength; }
 	void												release();
 	lto_module_t										module()					{ return _module; }
 	class InternalAtom&									internalAtom()				{ return _internalAtom; }
@@ -1110,6 +1113,78 @@ bool Parser::optimizeLTO(const std::vector<File*>				files,
 		if( stat(object_path.c_str(), &statBuffer) == 0 && S_ISDIR(statBuffer.st_mode) ) {
 			object_path += "/lto.o";
 		}
+	}
+
+	// Split large Fat LTO modules after full-module optimization to stay within the
+	// 24-bit scattered-relocation offset limit (16 MiB) on 32-bit Mach-O targets.
+	size_t totalBitcodeBytes = 0;
+	for (auto *f : files)
+		totalBitcodeBytes += f->contentLength();
+	unsigned splitParts = 1;
+	static auto splitFn = reinterpret_cast<unsigned (*)(lto_code_gen_t, unsigned, const char**)>(
+		::dlsym(::getHandle(), "lto_codegen_compile_optimized_split"));
+	if (splitFn != nullptr && options.arch == CPU_TYPE_ARM) {
+		if (const char* env = getenv("LD_MEDIOCRE_LTO_SPLIT")) {
+			long v = strtol(env, nullptr, 10);
+			if (v >= 1 && v <= 64)
+				splitParts = static_cast<unsigned>(v);
+		} else if (totalBitcodeBytes > (8u << 20)) {
+			// Aim for large ~6 MiB bitcode partitions (staying safely under the 16 MiB
+			// 24-bit scattered-relocation limit on 32-bit Mach-O despite uneven SplitModule).
+			splitParts = static_cast<unsigned>((totalBitcodeBytes + (6u << 20) - 1) / (6u << 20));
+			if (splitParts < 2) splitParts = 2;
+			if (splitParts > 32) splitParts = 32;
+		}
+	}
+
+	if (splitParts > 1 && splitFn != nullptr && !options.saveTemps && !options.bitcodeBundle) {
+		if ( ::lto_codegen_set_pic_model(generator, getCodeModel(options)) )
+			throwf("could not create set codegen model: %s", lto_get_error_message());
+		if ( !options.ltoCodegenOnly && ::lto_codegen_optimize(generator) )
+			throwf("could not do LTO optimization: '%s', using libLTO version '%s'", ::lto_get_error_message(), ::lto_get_version());
+		std::vector<const char*> paths(splitParts, nullptr);
+		unsigned got = splitFn(generator, splitParts, paths.data());
+		if (got == 0)
+			throwf("could not do split LTO codegen: '%s', using libLTO version '%s'", ::lto_get_error_message(), ::lto_get_version());
+		ld::relocatable::File* firstMacho = nullptr;
+		for (unsigned i = 0; i < got; ++i) {
+			int fd = ::open(paths[i], O_RDONLY);
+			struct stat st{};
+			if (fd < 0 || ::fstat(fd, &st) != 0 || st.st_size <= 0) {
+				if (fd >= 0) ::close(fd);
+				::unlink(paths[i]);
+				throwf("could not read split LTO object '%s'", paths[i]);
+			}
+			size_t sz = static_cast<size_t>(st.st_size);
+			uint8_t* buf = static_cast<uint8_t*>(::malloc(sz));
+			size_t pos = 0;
+			while (buf && pos < sz) {
+				ssize_t r = ::read(fd, buf + pos, sz - pos);
+				if (r <= 0) break;
+				pos += static_cast<size_t>(r);
+			}
+			::close(fd);
+			::unlink(paths[i]);
+			if (!buf || pos != sz) {
+				::free(buf);
+				throwf("could not load split LTO object '%s'", paths[i]);
+			}
+			char partName[64];
+			snprintf(partName, sizeof(partName), "lto.part%u.o", i);
+			ld::relocatable::File* partFile = parseMachOFile(buf, sz, partName, options, ld::File::Ordinal::LTOOrdinal());
+			loadMachO(partFile, options, handler, newAtoms, additionalUndefines, llvmAtoms, deadllvmAtoms);
+			if (!firstMacho)
+				firstMacho = partFile;
+		}
+		for (CStringToAtom::iterator li = llvmAtoms.begin(), le = llvmAtoms.end(); li != le; ++li) {
+			if ( li->second->compiledAtom() == NULL )
+				li->second->setCoalescedAway();
+		}
+		if (firstMacho) {
+			for (auto *f : files)
+				f->setDebugInfo(firstMacho->debugInfo(), firstMacho->path(), firstMacho->modificationTime(), firstMacho->cpuSubType(), firstMacho->cpuSubTypeFlags());
+		}
+		return true;
 	}
 
 	// Codegen Now

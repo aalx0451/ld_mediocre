@@ -1,6 +1,10 @@
 #include "FastLink.hpp"
 
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -31,6 +35,7 @@ struct LTOApi {
 	void (*cg_debug_opts)(lto_code_gen_t, const char*) = nullptr;
 	lto_bool_t (*cg_optimize)(lto_code_gen_t) = nullptr;
 	const void* (*cg_compile_opt)(lto_code_gen_t, size_t*) = nullptr;
+	unsigned (*cg_compile_opt_split)(lto_code_gen_t, unsigned, const char**) = nullptr;
 	const void* (*cg_compile)(lto_code_gen_t, size_t*) = nullptr;
 	const char* (*get_error)(void) = nullptr;
 
@@ -49,6 +54,7 @@ struct LTOApi {
 		sym(cg_debug_opts, "lto_codegen_debug_options");
 		sym(cg_optimize, "lto_codegen_optimize");
 		sym(cg_compile_opt, "lto_codegen_compile_optimized");
+		sym(cg_compile_opt_split, "lto_codegen_compile_optimized_split");
 		return sym(mod_create, "lto_module_create_from_memory_with_path") &&
 		       sym(mod_dispose, "lto_module_dispose") &&
 		       sym(mod_get_num_syms, "lto_module_get_num_symbols") &&
@@ -92,6 +98,7 @@ bool runFastLTO(Context& ctx) {
 	const bool hasExportFilter = ctx.opts->hasExportRestrictList();
 	const bool preserveAllDefs = ctx.opts->allGlobalsAreDeadStripRoots() || hasExportFilter;
 
+	size_t totalBitcodeBytes = 0;
 	for (const auto& obj : ctx.objs) {
 		if (!obj.isBitcode) {
 			// Only symbols referenced (N_UNDF) by native objects need to be preserved from LTO.
@@ -100,6 +107,12 @@ bool runFastLTO(Context& ctx) {
 					preserveSet.try_emplace(os.name, 1);
 			}
 			continue;
+		}
+		totalBitcodeBytes += obj.map.size;
+		if (totalBitcodeBytes > (24u << 20)) {
+			for (auto mm : mods) api.mod_dispose(mm);
+			api.cg_dispose(cg);
+			return ctx.fail("large LTO image (>24 MiB bitcode) uses multi-pool ld64 branch islands");
 		}
 		lto_module_t m = api.mod_create(obj.map.data, obj.map.size, obj.displayPath.c_str());
 		if (!m) {
@@ -139,50 +152,122 @@ bool runFastLTO(Context& ctx) {
 		api.cg_preserve(cg, tmp.c_str());
 	}
 
+	unsigned splitParts = 1;
+	if (api.cg_compile_opt_split && api.cg_optimize) {
+		if (const char* env = std::getenv("LD_MEDIOCRE_LTO_SPLIT")) {
+			long v = std::strtol(env, nullptr, 10);
+			if (v >= 1 && v <= 64)
+				splitParts = static_cast<unsigned>(v);
+		} else if (totalBitcodeBytes > (8u << 20)) {
+			// Aim for large ~6 MiB bitcode partitions (staying safely under the 16 MiB
+			// 24-bit scattered-relocation limit on 32-bit Mach-O despite uneven SplitModule).
+			splitParts = static_cast<unsigned>(std::clamp<size_t>((totalBitcodeBytes + (6u << 20) - 1) / (6u << 20), 2, 32));
+		}
+	}
+
 	const uint64_t tOpt0 = ctx.printStats ? mediocre::nowNs() : 0;
-	size_t outLen = 0;
-	const void* outObj = nullptr;
 	uint64_t tCg0 = tOpt0;
-	if (api.cg_optimize && api.cg_compile_opt) {
+	std::vector<std::pair<uint8_t*, size_t>> emittedObjs;
+	size_t totalOutLen = 0;
+
+	if (splitParts > 1 && api.cg_optimize && api.cg_compile_opt_split) {
 		if (api.cg_optimize(cg)) {
 			for (auto mm : mods) api.mod_dispose(mm);
 			api.cg_dispose(cg);
 			return ctx.fail("lto_codegen_optimize failed");
 		}
 		tCg0 = ctx.printStats ? mediocre::nowNs() : 0;
-		outObj = api.cg_compile_opt(cg, &outLen);
-	} else {
-		outObj = api.cg_compile(cg, &outLen);
-	}
-	if (!outObj || outLen == 0) {
+		std::vector<const char*> paths(splitParts, nullptr);
+		unsigned got = api.cg_compile_opt_split(cg, splitParts, paths.data());
+		if (got == 0) {
+			for (auto mm : mods) api.mod_dispose(mm);
+			api.cg_dispose(cg);
+			return ctx.fail("lto_codegen_compile_optimized_split failed");
+		}
+		emittedObjs.reserve(got);
+		bool readOk = true;
+		for (unsigned i = 0; i < got; ++i) {
+			int fd = ::open(paths[i], O_RDONLY);
+			struct stat st{};
+			if (fd < 0 || ::fstat(fd, &st) != 0 || st.st_size <= 0) {
+				if (fd >= 0) ::close(fd);
+				readOk = false;
+				continue;
+			}
+			size_t sz = static_cast<size_t>(st.st_size);
+			uint8_t* copy = static_cast<uint8_t*>(std::malloc(sz));
+			size_t pos = 0;
+			while (copy && pos < sz) {
+				ssize_t r = ::read(fd, copy + pos, sz - pos);
+				if (r <= 0) break;
+				pos += static_cast<size_t>(r);
+			}
+			::close(fd);
+			::unlink(paths[i]);
+			if (!copy || pos != sz) {
+				std::free(copy);
+				readOk = false;
+				continue;
+			}
+			emittedObjs.emplace_back(copy, sz);
+			totalOutLen += sz;
+		}
 		for (auto mm : mods) api.mod_dispose(mm);
 		api.cg_dispose(cg);
-		return ctx.fail("lto_codegen_compile failed");
+		if (!readOk || emittedObjs.empty()) {
+			for (auto& eo : emittedObjs) std::free(eo.first);
+			return ctx.fail("failed reading split LTO objects");
+		}
+	} else {
+		size_t outLen = 0;
+		const void* outObj = nullptr;
+		if (api.cg_optimize && api.cg_compile_opt) {
+			if (api.cg_optimize(cg)) {
+				for (auto mm : mods) api.mod_dispose(mm);
+				api.cg_dispose(cg);
+				return ctx.fail("lto_codegen_optimize failed");
+			}
+			tCg0 = ctx.printStats ? mediocre::nowNs() : 0;
+			outObj = api.cg_compile_opt(cg, &outLen);
+		} else {
+			outObj = api.cg_compile(cg, &outLen);
+		}
+		if (!outObj || outLen == 0) {
+			for (auto mm : mods) api.mod_dispose(mm);
+			api.cg_dispose(cg);
+			return ctx.fail("lto_codegen_compile failed");
+		}
+		uint8_t* copy = static_cast<uint8_t*>(std::malloc(outLen));
+		if (!copy) {
+			for (auto mm : mods) api.mod_dispose(mm);
+			api.cg_dispose(cg);
+			return ctx.fail("oom copying LTO object");
+		}
+		std::memcpy(copy, outObj, outLen);
+		for (auto mm : mods) api.mod_dispose(mm);
+		api.cg_dispose(cg);
+		emittedObjs.emplace_back(copy, outLen);
+		totalOutLen = outLen;
 	}
 	const uint64_t tCg1 = ctx.printStats ? mediocre::nowNs() : 0;
 
-	// Copy emitted Mach-O .o into owned buffer and release LLVM codegen immediately.
-	uint8_t* copy = static_cast<uint8_t*>(std::malloc(outLen));
-	if (!copy) {
-		for (auto mm : mods) api.mod_dispose(mm);
-		api.cg_dispose(cg);
-		return ctx.fail("oom copying LTO object");
+	for (size_t i = 0; i < emittedObjs.size(); ++i) {
+		uint32_t newObjIdx = kInvalidIdx;
+		std::string name = (emittedObjs.size() == 1) ? "lto.o" : ("lto.part" + std::to_string(i) + ".o");
+		if (!parseObjectBuffer(ctx, emittedObjs[i].first, emittedObjs[i].second, name,
+		                       static_cast<uint32_t>(ctx.objs.size()), false, newObjIdx)) {
+			for (size_t j = i; j < emittedObjs.size(); ++j)
+				std::free(emittedObjs[j].first);
+			return false;
+		}
+		ctx.ownedMallocs.push_back(emittedObjs[i].first);
+		if (ctx.objs[newObjIdx].hasCompactUnwind)
+			ctx.hasCompactUnwind = true;
 	}
-	std::memcpy(copy, outObj, outLen);
-	for (auto mm : mods) api.mod_dispose(mm);
-	api.cg_dispose(cg);
-
-	uint32_t newObjIdx = kInvalidIdx;
-	if (!parseObjectBuffer(ctx, copy, outLen, "lto.o", static_cast<uint32_t>(ctx.objs.size()), false, newObjIdx)) {
-		std::free(copy);
-		return false;
-	}
-	ctx.ownedMallocs.push_back(copy);
-	if (ctx.objs[newObjIdx].hasCompactUnwind)
-		ctx.hasCompactUnwind = true;
 	if (ctx.printStats) {
-		std::fprintf(stderr, "  [fast] lto=%.2fms (prep=%.2fms opt=%.2fms cg=%.2fms obj=%zu B)\n",
-		             (tCg1 - t0) / 1e6, (tOpt0 - t0) / 1e6, (tCg0 - tOpt0) / 1e6, (tCg1 - tCg0) / 1e6, outLen);
+		std::fprintf(stderr, "  [fast] lto=%.2fms (prep=%.2fms opt=%.2fms cg=%.2fms parts=%zu obj=%zu B)\n",
+		             (tCg1 - t0) / 1e6, (tOpt0 - t0) / 1e6, (tCg0 - tOpt0) / 1e6, (tCg1 - tCg0) / 1e6,
+		             emittedObjs.size(), totalOutLen);
 	}
 	// Keep libLTO resident (LLVM registers exit-time handlers inside the DSO).
 	return true;
